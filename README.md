@@ -14,7 +14,7 @@ ESP32-Printer-Remote 是一个基于 **ESP32-S3** 的双模式 USB 桥接器固�
 | 模式 | 功能 | 应用场景 |
 |------|------|----------|
 | 🖨️ **打印模式** | USB打印机 → 网络打印机 | 办公室/家庭共享老旧USB打印机 |
-| 🎮 **远控模式** | 模拟键盘（有线/蓝牙） | PPT遥控、电脑远程控制、智能家居中控 |
+| 🎮 **远控模式** | 模拟蓝牙键盘 | PPT遥控、电脑远程控制、智能家居中控 |
 
 ### 特性一览
 
@@ -23,7 +23,7 @@ ESP32-Printer-Remote 是一个基于 **ESP32-S3** 的双模式 USB 桥接器固�
 - ✅ **网络自适应**：支持客户端模式（连路由器）和热点模式（AP）
 - ✅ **完整Web后台**：状态监控、WiFi管理、虚拟键盘、系统设置
 - ✅ **WebSocket实时通信**：按键响应迅速，延迟低
-- ✅ **有线+蓝牙双远控**：USB有线（零延迟）或蓝牙无线（自由），自动切换
+- ✅ **蓝牙无线远控**：配对 `ESP32 Remote` 即可远程输入
 
 
 ## 🛠️ 硬件要求
@@ -37,37 +37,31 @@ ESP32-Printer-Remote 是一个基于 **ESP32-S3** 的双模式 USB 桥接器固�
 
 ⚠️ **注意**：ESP32（经典版）、ESP32-C3、ESP32-S2 均不适用本固件，必须使用 **ESP32-S3**。
 
+⚠️ **打印模式需外接供电**：ESP32-S3-DevKitC-1 原生 USB 口默认不对外输出 5V VBUS，打印机无法枚举。需使用「带独立供电的 Type-C OTG 转接器」或「带供电的 USB Hub」为打印机供电。
+
 
 ## 🚀 快速开始
 
-### 1. 环境准备
+### 1. 环境准备（PlatformIO，推荐）
 
-- 安装 [Arduino IDE](https://www.arduino.cc/en/software)（推荐2.x版本）
-- 安装ESP32开发板支持：工具 → 开发板管理器 → 搜索 `esp32` 安装
-- 安装依赖库（库管理器搜索安装）：
-  - `WebSockets` by Markus Sattler
-  - `ArduinoJson` by Benoit Blanchon
-  - `BleKeyboard` by T-vK
-  - `Adafruit TinyUSB` by Adafruit
+- 安装 [VS Code](https://code.visualstudio.com/) + [PlatformIO IDE 扩展](https://platformio.org/install/ide?install=vscode)
+- 克隆项目后 PlatformIO 会自动安装依赖（ArduinoJson、WebSockets、ESP32 BLE Keyboard、Adafruit TinyUSB）
 
-### 2. 开发板设置（重要！）
+> 仍可用 Arduino IDE 打开 `src/main.cpp` 编译，但需手动安装上述库，且需自行处理编译错误（如函数前置声明）。
 
-在 `工具` 菜单中设置以下选项：
+### 2. 开发板设置（PlatformIO 已内置）
 
-| 设置项 | 值 |
-|--------|-----|
-| Board | **ESP32S3 Dev Module** |
-| USB Mode | **USB-OTG (TinyUSB)** |
-| USB CDC On Boot | **Disabled** |
-| Partition Scheme | Default 4MB with spiffs |
+`platformio.ini` 已配置：
+- `board = esp32-s3-devkitc-1`
+- `framework = arduino`
+- `-DARDUINO_USB_MODE=1`（USB-OTG TinyUSB）
+- `-DARDUINO_USB_CDC_ON_BOOT=0`
 
 ### 3. 烧录固件
 
 ```bash
-git clone https://github.com/maomao717/ESP32-Printer-Remote.git
+pio run -t upload --upload-port COMx   # COMx 替换为实际串口
 ```
-- 用Arduino IDE打开 `ESP32_Printer_Remote.ino`
-- 选择正确的端口，点击"上传"
 
 ### 4. 首次配置
 
@@ -94,9 +88,7 @@ git clone https://github.com/maomao717/ESP32-Printer-Remote.git
 ### 远控模式
 
 1. 切换至远控模式（网页后台点击"远控模式"）
-2. 控制方式选择：
-   - **有线模式**：用USB线将ESP32-S3连接电脑，电脑自动识别为键盘
-   - **蓝牙模式**：电脑蓝牙搜索 `ESP32 Remote` 并配对
+2. 电脑蓝牙搜索 `ESP32 Remote` 并配对
 3. 访问网页后台，使用虚拟键盘控制电脑：
    - 点击按键 → 电脑收到对应按键
    - 输入文本 → 电脑自动打字
