@@ -1,5 +1,5 @@
 ﻿/**
- * ESP32-S3 双模式 USB 桥接器 v5.2.3 - 完整修正版
+ * ESP32-S3 双模式 USB 桥接器 v5.2.5 - 完整修正版
  * 
  * 模式1 - 打印模式：USB打印机 → 网络打印（RAW端口9100）
  * 模式2 - 远控模式：模拟键盘（USB有线 + 蓝牙无线）远程控制电脑
@@ -10,15 +10,18 @@
 #include <DNSServer.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
-// #include "USB.h"      // 删除或注释
-// #include "USBHID.h"   // 删除或注释
+// 打印模式：ESP-IDF 原生 USB Host 栈
 #include "usb/usb_host.h"
+// 远控模式（有线）：Arduino 核心自带的 TinyUSB Device HID 栈
+#include "USB.h"
+#include "USBHID.h"
+#include "USBHIDConsumerControl.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
-#include <Adafruit_TinyUSB.h>
 #include <BleKeyboard.h>
+#include "BLEDevice.h"
 // ====================== 宏定义补充 ======================
 #ifndef USB_B_DESCRIPTOR_TYPE_ENDPOINT
 #define USB_B_DESCRIPTOR_TYPE_ENDPOINT 0x05
@@ -100,7 +103,36 @@ static SemaphoreHandle_t hidMutex = NULL;
 #define USB_RECV_BUF_SIZE 4096
 static uint8_t recvBuf[USB_RECV_BUF_SIZE];
 
-Adafruit_USBD_HID usb_hid;
+// 有线 USB 键盘 HID 设备（不使用核心的 USBHIDKeyboard.h，避免其 KeyReport
+// 与 BleKeyboard.h 的 KeyReport 类型重名；直接用底层 USBHID 注册描述符）
+static const uint8_t wiredKeyboardReportDesc[] = {
+    TUD_HID_REPORT_DESC_KEYBOARD(HID_REPORT_ID(HID_REPORT_ID_KEYBOARD))
+};
+
+class WiredKeyboardHID : public USBHIDDevice {
+public:
+    USBHID hid;
+
+    WiredKeyboardHID() {
+        hid.addDevice(this, sizeof(wiredKeyboardReportDesc));
+    }
+    void begin() { hid.begin(); }
+    bool ready() { return hid.ready(); }
+
+    // 发送单个 8 字节标准键盘报告（modifier + 1 个键码，其余 5 键位为 0）
+    void sendRaw(uint8_t modifiers, uint8_t keycode) {
+        uint8_t report[8] = {modifiers, 0, keycode, 0, 0, 0, 0, 0};
+        hid.SendReport(HID_REPORT_ID_KEYBOARD, report, sizeof(report));
+    }
+
+    uint16_t _onGetDescriptor(uint8_t* buffer) override {
+        memcpy(buffer, wiredKeyboardReportDesc, sizeof(wiredKeyboardReportDesc));
+        return sizeof(wiredKeyboardReportDesc);
+    }
+};
+
+WiredKeyboardHID usbWiredKeyboard;
+USBHIDConsumerControl usbWiredConsumer;
 BleKeyboard bleKeyboard("ESP32 Remote", "Espressif", 100);
 
 volatile bool ctrlPressed = false;
@@ -344,8 +376,8 @@ void initUsbHost() {
     usbMutex = xSemaphoreCreateMutex();
     xTaskCreatePinnedToCore(usbHostTask, "usb_events", 8192, NULL, 3, NULL, 0);
     
-    // 删除这行：USB.begin();  // 用 Adafruit_TinyUSB 代替
-    
+    // 注意：打印模式绝不能调用 USB.begin()，否则会初始化 TinyUSB Device，
+    // 与上面的 ESP-IDF USB Host 栈抢占同一 USB-OTG 外设。
     Serial.println("[USB] Host initialized");
 }
 void deinitUsbHost() {
@@ -367,43 +399,52 @@ void deinitUsbHost() {
     Serial.println("[USB] Host deinitialized");
 }
 
-// ====================== 有线 HID ======================
-void sendUsbKeyReport(uint8_t modifiers, uint8_t keycode) {
+// ====================== 有线 USB HID ======================
+uint8_t currentModifierBits();  // 前置声明
+
+void sendUsbRawReport(uint8_t modifiers, uint8_t keycode) {
     if (!usbHidReady) return;
-    uint8_t report[8] = {0}; 
-    report[0] = modifiers; 
-    report[2] = keycode;
-    usb_hid.sendReport(1, report, sizeof(report)); 
-    delay(20);
-    report[0] = 0; 
-    report[2] = 0; 
-    usb_hid.sendReport(1, report, sizeof(report));
+    usbWiredKeyboard.sendRaw(modifiers, keycode);
 }
 
-void sendUsbKeyPress(uint8_t keycode) { 
-    sendUsbKeyReport(0, keycode); 
+void sendUsbKeyPress(uint8_t keycode) {
+    sendUsbRawReport(0, keycode);
+    delay(10);
+    sendUsbRawReport(0, 0);
 }
 
-void sendUsbKeyPressWithModifiers(uint8_t keycode, bool ctrl, bool alt, bool shift, bool gui) {
-    uint8_t modifiers = 0;
-    if (ctrl) modifiers |= 0x01; 
-    if (shift) modifiers |= 0x02;
-    if (alt) modifiers |= 0x04; 
-    if (gui) modifiers |= 0x08;
-    sendUsbKeyReport(modifiers, keycode);
+// 真实键盘语义：按下字符键后松开，修饰键保持按住
+void sendUsbKeyTapHoldingModifiers(uint8_t keycode) {
+    uint8_t m = currentModifierBits();
+    sendUsbRawReport(m, keycode);
+    delay(10);
+    sendUsbRawReport(m, 0);
 }
 
 void sendUsbString(const char* str) {
     while (*str) {
         char c = *str++;
         if (c >= 'a' && c <= 'z') sendUsbKeyPress(HID_KEY_A + (c - 'a'));
-        else if (c >= 'A' && c <= 'Z') sendUsbKeyPressWithModifiers(HID_KEY_A + (c - 'A'), false, false, true, false);
+        else if (c >= 'A' && c <= 'Z') {
+            sendUsbRawReport(0x02, HID_KEY_A + (c - 'A'));
+            delay(10);
+            sendUsbRawReport(0, 0);
+        }
         else if (c >= '1' && c <= '9') sendUsbKeyPress(HID_KEY_1 + (c - '1'));
         else if (c == '0') sendUsbKeyPress(HID_KEY_0);
         else if (c == ' ') sendUsbKeyPress(HID_KEY_SPACE);
         else if (c == '\n') sendUsbKeyPress(HID_KEY_ENTER);
-        delay(30);
+        delay(20);
     }
+}
+
+// 媒体键（Consumer Control），返回 true 表示已通过有线通道发送
+bool sendUsbMedia(uint16_t consumerUsage) {
+    if (!usbHidReady) return false;
+    usbWiredConsumer.press(consumerUsage);
+    delay(10);
+    usbWiredConsumer.release();
+    return true;
 }
 
 // ====================== 蓝牙 HID ======================
@@ -474,7 +515,7 @@ void sendBleRawReport(uint8_t modifiers, uint8_t keycode) {
 void sendRemoteKeyTapHoldingModifiers(uint8_t keycode) {
     if (xSemaphoreTake(hidMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         if (usbHidReady) {
-            sendUsbKeyPressWithModifiers(keycode, ctrlPressed, altPressed, shiftPressed, guiPressed);
+            sendUsbKeyTapHoldingModifiers(keycode);
         } else {
             uint8_t m = currentModifierBits();
             sendBleRawReport(m, keycode);
@@ -485,14 +526,13 @@ void sendRemoteKeyTapHoldingModifiers(uint8_t keycode) {
     }
 }
 
-void sendRemoteKeyPressWithModifiers(uint8_t keycode, bool ctrl, bool alt, bool shift, bool gui) {
-    if (xSemaphoreTake(hidMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        if (usbHidReady) {
-            sendUsbKeyPressWithModifiers(keycode, ctrl, alt, shift, gui);
-        } else if (bleReady && bleKeyboard.isConnected()) {
-            sendBleKeyPressWithModifiers(keycode, ctrl, alt, shift, gui);
-        }
-        xSemaphoreGive(hidMutex);
+// 修饰键状态变化：实时上报到当前活动通道
+void sendRemoteModifierState() {
+    uint8_t m = currentModifierBits();
+    if (usbHidReady) {
+        sendUsbRawReport(m, 0);
+    } else {
+        sendBleRawReport(m, 0);
     }
 }
 
@@ -558,7 +598,7 @@ void handleRemoteCommand(JsonObject& cmd) {
         // 真实键盘语义：修饰键按下/松开立即上报，支持 Shift 单击切换中英文、
         // Ctrl+Shift / Alt+Shift 切换输入法、Win 单击打开开始菜单
         if (xSemaphoreTake(hidMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            if (!usbHidReady) sendBleRawReport(currentModifierBits(), 0);
+            sendRemoteModifierState();
             xSemaphoreGive(hidMutex);
         }
     } 
@@ -575,16 +615,38 @@ void handleRemoteCommand(JsonObject& cmd) {
     } 
     else if (type == "media") {
         String mediaKey = cmd["media"];
+        // Consumer Control 标准 usage code（有线/蓝牙共用同一数值）
+        uint16_t usbUsage = 0;
+        if (mediaKey == "volup") usbUsage = CONSUMER_CONTROL_VOLUME_INCREMENT;
+        else if (mediaKey == "voldown") usbUsage = CONSUMER_CONTROL_VOLUME_DECREMENT;
+        else if (mediaKey == "mute") usbUsage = CONSUMER_CONTROL_MUTE;
+        else if (mediaKey == "playpause") usbUsage = CONSUMER_CONTROL_PLAY_PAUSE;
+        else if (mediaKey == "next") usbUsage = CONSUMER_CONTROL_SCAN_NEXT;
+        else if (mediaKey == "prev") usbUsage = CONSUMER_CONTROL_SCAN_PREVIOUS;
+        if (!usbUsage) return;
+
+        // 有线优先（Consumer Control 通道），蓝牙未连接时也由有线兜底
+        if (usbHidReady) {
+            if (xSemaphoreTake(hidMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+                sendUsbMedia(usbUsage);
+                xSemaphoreGive(hidMutex);
+            }
+            return;
+        }
+
         if (!bleReady || !bleKeyboard.isConnected()) return;
-        if (mediaKey == "volup") { bleKeyboard.write(KEY_MEDIA_VOLUME_UP); }
-        else if (mediaKey == "voldown") { bleKeyboard.write(KEY_MEDIA_VOLUME_DOWN); }
-        else if (mediaKey == "mute") { bleKeyboard.write(KEY_MEDIA_MUTE); }
-        else if (mediaKey == "playpause") { bleKeyboard.write(KEY_MEDIA_PLAY_PAUSE); }
-        else if (mediaKey == "next") { bleKeyboard.write(KEY_MEDIA_NEXT_TRACK); }
-        else if (mediaKey == "prev") { bleKeyboard.write(KEY_MEDIA_PREVIOUS_TRACK); }
-        delay(50);
-        MediaKeyReport empty = {0, 0};
-        bleKeyboard.write(empty);
+        if (xSemaphoreTake(hidMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            if (mediaKey == "volup") bleKeyboard.write(KEY_MEDIA_VOLUME_UP);
+            else if (mediaKey == "voldown") bleKeyboard.write(KEY_MEDIA_VOLUME_DOWN);
+            else if (mediaKey == "mute") bleKeyboard.write(KEY_MEDIA_MUTE);
+            else if (mediaKey == "playpause") bleKeyboard.write(KEY_MEDIA_PLAY_PAUSE);
+            else if (mediaKey == "next") bleKeyboard.write(KEY_MEDIA_NEXT_TRACK);
+            else if (mediaKey == "prev") bleKeyboard.write(KEY_MEDIA_PREVIOUS_TRACK);
+            delay(50);
+            MediaKeyReport empty = {0, 0};
+            bleKeyboard.write(empty);
+            xSemaphoreGive(hidMutex);
+        }
     }
 }
 
@@ -645,66 +707,92 @@ void initRemoteMode();  // 前置声明
 
 void switchWorkMode(WorkMode newMode) {
     if (currentWorkMode == newMode) return;
-    
-    Serial.printf("[Mode] Switching from %d to %d\n", currentWorkMode, newMode);
-    
-    if (currentWorkMode == MODE_PRINTER) {
-        deinitUsbHost();
-    } else {
-        // 断开当前 HID 连接
-        if (bleReady && bleKeyboard.isConnected()) {
-            bleKeyboard.end();
-            delay(100);
-        }
-        usbHidReady = false;
-    }
-    
-    // 先更新模式标记：USB Host 事件回调依赖 currentWorkMode 判定是否接受新设备
-    currentWorkMode = newMode; 
+
+    Serial.printf("[Mode] Switching from %d to %d (reboot)\n", currentWorkMode, newMode);
+
+    // USB-OTG 外设被 Host 栈和 TinyUSB Device 栈互斥占用，无法运行时共存，
+    // 且 TinyUSBDevice 没有可用的 deinit。改为保存模式后重启，开机二选一初始化。
+    currentWorkMode = newMode;
     prefs.putInt("work_mode", newMode);
-    
-    if (newMode == MODE_PRINTER) {
-        initUsbHost();
-    } else {
-        initRemoteMode();
-    }
+    prefs.end();
+    delay(300);   // 等 HTTP 响应发出
+    ESP.restart();
 }
 
 // ====================== 初始化远控模式 ======================
+// BLE GAP 诊断回调：抓配对完成状态、密钥交换、更新连接参数等关键事件
+void bleGapDiagHandler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param) {
+    switch (event) {
+        case ESP_GAP_BLE_SEC_REQ_EVT:
+            Serial.println("[BLE] SEC_REQ（电脑发起配对）");
+            break;
+        case ESP_GAP_BLE_AUTH_CMPL_EVT:
+            Serial.printf("[BLE] AUTH_CMPL success=%d%s\n",
+                param->ble_security.auth_cmpl.success,
+                param->ble_security.auth_cmpl.success ? "" : "（配对失败）");
+            break;
+        case ESP_GAP_BLE_KEY_EVT:
+            Serial.printf("[BLE] KEY_EVT type=%d\n", param->ble_security.ble_key.key_type);
+            break;
+        case ESP_GAP_BLE_UPDATE_CONN_PARAMS_EVT:
+            Serial.printf("[BLE] CONN_PARAMS status=%d interval=%d latency=%d timeout=%d\n",
+                param->update_conn_params.status,
+                param->update_conn_params.conn_int,
+                param->update_conn_params.latency,
+                param->update_conn_params.timeout);
+            break;
+        default:
+            break;
+    }
+}
+
 void initRemoteMode() {
     hidMutex = xSemaphoreCreateMutex();
-    
-    // 暂时禁用有线 HID，避免和 USB Host 冲突
-    // usb_hid.setReportDescriptor(keyboard_report_desc, sizeof(keyboard_report_desc));
-    // usb_hid.begin();
-    // for (int i = 0; i < 50; i++) { 
-    //     if (TinyUSBDevice.mounted()) { 
-    //         usbHidReady = true; 
-    //         Serial.println("[HID] USB HID ready");
-    //         break; 
-    //     } 
-    //     delay(100); 
-    // }
-    
-    usbHidReady = false;  // 强制使用蓝牙
-    
+
+    // ---- 有线 USB HID Device（键盘 + Consumer Control 媒体键）----
+    // VID/PID/字符串必须在 USB.begin() 之前设置
+    USB.VID(0x303A);
+    USB.PID(0x19E3);
+    USB.manufacturerName("Espressif");
+    USB.productName("ESP32 Remote");
+    usbWiredKeyboard.begin();
+    usbWiredConsumer.begin();
+    USB.begin();   // 初始化 TinyUSB（全局只能调用一次）
+
+    // ---- 蓝牙 HID 键盘（与有线并行，电脑连上哪个用哪个）----
     // PnP 版本跟随固件内容变化，防止 Windows 缓存旧 HID 描述符导致刷机后需手动删配对
     uint32_t sketchHash = ESP.getSketchMD5().length() > 0 ? 
         (uint32_t)strtoul(ESP.getSketchMD5().substring(0, 6).c_str(), NULL, 16) : 0x0210;
     bleKeyboard.set_version((uint16_t)(sketchHash & 0xFFFF));
-    
+
+    // v5.2.5 一次性迁移：清除设备端旧的蓝牙绑定密钥。
+    // 电脑端"删除设备"只清了电脑侧，ESP32 NVS（bt_config）里的旧 LTK/IRK 仍在，
+    // 会导致重新配对后 SMP 状态不一致、Windows 反复重连且把设备归为"其他设备"。
+    if (!prefs.getBool("ble_bond_cleared_525", false)) {
+        Preferences btPrefs;
+        if (btPrefs.begin("bt_config", false)) {
+            btPrefs.clear();
+            btPrefs.end();
+            Serial.println("[BLE] 已清除设备端旧蓝牙绑定（一次性迁移）");
+        }
+        prefs.putBool("ble_bond_cleared_525", true);
+    }
+
+    BLEDevice::setCustomGapHandler(bleGapDiagHandler);
+    Serial.printf("[BLE] init 前空闲堆: %u bytes\n", ESP.getFreeHeap());
     bleKeyboard.begin(); 
+    Serial.printf("[BLE] init 后空闲堆: %u bytes\n", ESP.getFreeHeap());
     bleReady = true;
-    remoteReady = bleReady;
-    
-    Serial.printf("[Remote] BLE keyboard ready (USB HID disabled), PnP v=0x%04X\n", (uint16_t)(sketchHash & 0xFFFF));
+    remoteReady = true;
+
+    Serial.printf("[Remote] Wired USB HID + BLE keyboard ready, PnP v=0x%04X\n", (uint16_t)(sketchHash & 0xFFFF));
 }
 
 // ====================== 网页服务器 ======================
 void setupWebServer() {
     server.on("/", HTTP_GET, []() {
         String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1'>";
-        html += "<title>ESP32 双模式桥接器 v5.2.3</title><style>";
+        html += "<title>ESP32 双模式桥接器 v5.2.5</title><style>";
         html += "*{margin:0;padding:0;box-sizing:border-box;}";
         html += "body{font-family:'Segoe UI',Arial,sans-serif;background:linear-gradient(135deg,#1a1a2e,#16213e);min-height:100vh;color:#eee;}";
         html += ".container{max-width:1200px;margin:0 auto;padding:20px;}h1{text-align:center;margin-bottom:30px;color:#00d4ff;}";
@@ -738,15 +826,15 @@ void setupWebServer() {
         html += "function sendText(){let t=document.getElementById('textInput').value;if(t){sendCmd({type:'text',text:t});document.getElementById('textInput').value='';}}";
         html += "function toggleModifier(m){let b=document.getElementById('mod_'+m);let a=b.classList.toggle('active');sendCmd({type:'modifier',modifier:m,pressed:a});}";
         html += "function sendCombined(k){sendCmd({type:'combined',key:k});}function sendMedia(k){sendCmd({type:'media',media:k});}";
-        html += "function switchMode(m){fetch('/api/mode?mode='+m).then(()=>setTimeout(()=>location.reload(),500));}";
+        html += "function switchMode(m){if(confirm('切换模式需要重启设备，确定？'))fetch('/api/mode?mode='+m).then(()=>{alert('设备正在重启，约 3 秒后自动刷新');setTimeout(()=>location.reload(),3000);});}";
         html += "function reboot(){if(confirm('Reboot?'))fetch('/api/reboot');}";
         html += "function loadWiFiList(){fetch('/api/networks').then(r=>r.json()).then(d=>{let h='</td><th>SSID</th><th>Signal</th><th>Action</th><tr>';d.forEach(n=>{if(n.ssid)h+=`<tr><td>${n.ssid}</td><td>${n.rssi}dBm</td><td><button onclick='connectWiFi(\"${n.ssid}\")'>Connect</button></td>`;});h+='</table>';document.getElementById('wifiList').innerHTML=h;});}";
         html += "function connectWiFi(ssid){let p=prompt('Password for '+ssid+':');if(p){fetch('/api/wifi/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ssid:ssid,password:p})}).then(()=>{alert('Added, rebooting...');setTimeout(()=>location.reload(),3000);});}}";
         html += "function addWiFi(){let s=document.getElementById('newSsid').value;let p=document.getElementById('newPwd').value;if(s){fetch('/api/wifi/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ssid:s,password:p})}).then(()=>location.reload());}}";
         html += "function clearWiFi(){if(confirm('Clear all?'))fetch('/api/wifi/clear').then(()=>location.reload());}";
-        html += "setInterval(()=>{fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('mode_display').innerText=d.mode==='printer'?'🖨️ Printer':'🎮 Remote';document.getElementById('device_status').innerHTML=d.printer_ready?'🖨️ Printer Ready':(d.usb_hid_ready||d.ble_ready)?'🎮 Remote Ready':'❌ Not Ready';document.getElementById('ip_display').innerText=d.ip;document.getElementById('wifi_display').innerText=d.ssid;document.getElementById('heap_display').innerText=d.heap;});},3000);";
+        html += "setInterval(()=>{fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('mode_display').innerText=d.mode==='printer'?'🖨️ Printer':'🎮 Remote';document.getElementById('device_status').innerHTML=d.printer_ready?'🖨️ 打印机已连接':(d.mode==='remote'?(d.usb_hid_ready?'🔌 有线已连接 ':'')+(d.ble_connected?'🔵 蓝牙已连接':(d.usb_hid_ready?'':'⏳ 等待连接')):'❌ Not Ready');document.getElementById('ip_display').innerText=d.ip;document.getElementById('wifi_display').innerText=d.ssid;document.getElementById('heap_display').innerText=d.heap;});},3000);";
         html += "window.onload=()=>{connectWS();loadWiFiList();};</script></head><body><div class='container'>";
-        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.2.3</h1>";
+        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.2.5</h1>";
         html += "<div class='mode-switch'><button class='mode-btn printer" + String(currentWorkMode == MODE_PRINTER ? " active" : "") + "' onclick='switchMode(\"printer\")'>🖨️ 打印模式</button>";
         html += "<button class='mode-btn remote" + String(currentWorkMode == MODE_REMOTE ? " active" : "") + "' onclick='switchMode(\"remote\")'>🎮 远控模式</button></div>";
         html += "<div class='card'><h3>📊 系统状态</h3><div class='status-grid'>";
@@ -861,7 +949,7 @@ void setupWebServer() {
 void setup() {
     Serial.begin(115200); 
     delay(1000);
-    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.2.3 ===\n");
+    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.2.5 ===\n");
     
     prefs.begin("usb_bridge", false); 
     loadWiFiConfigs();
@@ -891,6 +979,19 @@ void loop() {
     
     server.handleClient(); 
     webSocket.loop();
+
+    // 远控模式：动态检测有线 USB HID 是否已被主机枚举
+    if (currentWorkMode == MODE_REMOTE) {
+        usbHidReady = usbWiredKeyboard.ready();
+        // 蓝牙连接状态边沿日志：排查反复连接/断开
+        static bool lastBleConnected = false;
+        bool bleConnected = bleReady && bleKeyboard.isConnected();
+        if (bleConnected != lastBleConnected) {
+            Serial.printf("[BLE] 连接状态变化: %s（空闲堆 %u）\n",
+                bleConnected ? "已连接" : "已断开", ESP.getFreeHeap());
+            lastBleConnected = bleConnected;
+        }
+    }
     
     if (currentWorkMode == MODE_PRINTER && printerReady) {
         WiFiClient client = printServer.available();
