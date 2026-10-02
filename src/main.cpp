@@ -580,6 +580,8 @@ void connectToBestWiFi() {
 }
 
 // ====================== 模式切换 ======================
+void initRemoteMode();  // 前置声明
+
 void switchWorkMode(WorkMode newMode) {
     if (currentWorkMode == newMode) return;
     
@@ -596,14 +598,15 @@ void switchWorkMode(WorkMode newMode) {
         usbHidReady = false;
     }
     
+    // 先更新模式标记：USB Host 事件回调依赖 currentWorkMode 判定是否接受新设备
+    currentWorkMode = newMode; 
+    prefs.putInt("work_mode", newMode);
+    
     if (newMode == MODE_PRINTER) {
         initUsbHost();
     } else {
         initRemoteMode();
     }
-    
-    currentWorkMode = newMode; 
-    prefs.putInt("work_mode", newMode);
 }
 
 // ====================== 初始化远控模式 ======================
