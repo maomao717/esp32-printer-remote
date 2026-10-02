@@ -107,6 +107,7 @@ volatile bool ctrlPressed = false;
 volatile bool altPressed = false;
 volatile bool shiftPressed = false;
 volatile bool guiPressed = false;
+volatile bool guiComboUsed = false;  // Win 点亮期间是否搭配过其他键
 
 struct KeyMapping { const char* name; uint8_t key; };
 KeyMapping keyMap[] = {
@@ -453,6 +454,7 @@ void sendRemoteKeyPress(uint8_t keycode) {
 }
 
 void sendRemoteKeyPressWithModifiers(uint8_t keycode, bool ctrl, bool alt, bool shift, bool gui) {
+    if (gui && keycode != 0) guiComboUsed = true;  // Win 与其他键组合过，松开时不再触发开始菜单
     if (xSemaphoreTake(hidMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         if (usbHidReady) {
             sendUsbKeyPressWithModifiers(keycode, ctrl, alt, shift, gui);
@@ -521,7 +523,15 @@ void handleRemoteCommand(JsonObject& cmd) {
         if (mod == "ctrl") ctrlPressed = pressed; 
         else if (mod == "alt") altPressed = pressed;
         else if (mod == "shift") shiftPressed = pressed; 
-        else if (mod == "gui") guiPressed = pressed;
+        else if (mod == "gui") {
+            guiPressed = pressed;
+            if (pressed) {
+                guiComboUsed = false;  // 点亮时重置组合标记
+            } else if (!guiComboUsed) {
+                // 点亮期间未搭配其他键 → 视为单击 Win，打开开始菜单
+                sendRemoteKeyPressWithModifiers(0, false, false, false, true);
+            }
+        }
     } 
     else if (type == "combined") {
         String keyName = cmd["key"]; 
