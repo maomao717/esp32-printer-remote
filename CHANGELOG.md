@@ -1,0 +1,26 @@
+# 更新日志
+
+## v5.2-fix2（2026-10-02）
+
+### 修复：蓝牙远控按键全部错乱
+
+**现象**：蓝牙配对成功且有动作，但电脑收到的指令与网页端发出的完全对不上（如点击 `volup`，电脑却收到 Shift 按下）。
+
+**根因**：误用 BleKeyboard 库 API。
+
+| 原代码 | 问题 |
+|--------|------|
+| `bleKeyboard.write(keycode)` | `write(uint8_t)` 接收的是 **ASCII 字符**（Arduino Keyboard 约定：128~135 为修饰键、>=136 为非打印键），固件却传入原始 HID 键码，全部被错误转换 |
+| 媒体键用键盘页码 `0xCD/0xB5/0xB6` | 这些是 **Consumer Page** 键值，键盘报告描述符根本不识别 |
+
+**修复**：
+
+- 普通按键改走 `sendReport(KeyReport*)` 发送原始 HID 报告（按下 + 50ms 后释放）
+- 媒体键（volup/voldown/mute/playpause/next/prev）改走库的媒体通道 `KEY_MEDIA_*`（独立 Consumer Control 报告），发送后补发空报告复位
+
+> 提示：修复后首次使用，建议先在电脑蓝牙设置中删除旧的 `ESP32 Remote` 配对再重新配对，避免缓存的旧 HID 描述符干扰。
+
+### 已知限制（硬件/设计）
+
+- **远控有线模式不可用**：固件中 USB HID 被强制禁用（ESP32-S3 只有一个原生 USB 外设，与打印模式的 USB Host 冲突），远控只能走蓝牙
+- **打印模式需外接供电 OTG**：ESP32-S3-DevKitC-1 原生 USB 口不输出 5V VBUS，打印机无法枚举。需使用「带独立供电的 Type-C OTG 转接器」或「带供电的 USB Hub」
