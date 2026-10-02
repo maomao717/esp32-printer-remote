@@ -1,5 +1,5 @@
 ﻿/**
- * ESP32-S3 双模式 USB 桥接器 v5.2.2 - 完整修正版
+ * ESP32-S3 双模式 USB 桥接器 v5.2.3 - 完整修正版
  * 
  * 模式1 - 打印模式：USB打印机 → 网络打印（RAW端口9100）
  * 模式2 - 远控模式：模拟键盘（USB有线 + 蓝牙无线）远程控制电脑
@@ -436,7 +436,10 @@ void sendBleKeyPressWithModifiers(uint8_t keycode, bool ctrl, bool alt, bool shi
 
 void sendBleString(const char* str) { 
     if (bleReady && bleKeyboard.isConnected()) {
-        bleKeyboard.print(str);
+        // HID 键盘只能发送 ASCII 键码，过滤掉中文等非 ASCII 字节避免乱码
+        for (const char* p = str; *p; p++) {
+            if ((uint8_t)*p < 128) bleKeyboard.write(*p);
+        }
     }
 }
 
@@ -701,7 +704,7 @@ void initRemoteMode() {
 void setupWebServer() {
     server.on("/", HTTP_GET, []() {
         String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1'>";
-        html += "<title>ESP32 双模式桥接器 v5.2</title><style>";
+        html += "<title>ESP32 双模式桥接器 v5.2.3</title><style>";
         html += "*{margin:0;padding:0;box-sizing:border-box;}";
         html += "body{font-family:'Segoe UI',Arial,sans-serif;background:linear-gradient(135deg,#1a1a2e,#16213e);min-height:100vh;color:#eee;}";
         html += ".container{max-width:1200px;margin:0 auto;padding:20px;}h1{text-align:center;margin-bottom:30px;color:#00d4ff;}";
@@ -743,7 +746,7 @@ void setupWebServer() {
         html += "function clearWiFi(){if(confirm('Clear all?'))fetch('/api/wifi/clear').then(()=>location.reload());}";
         html += "setInterval(()=>{fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('mode_display').innerText=d.mode==='printer'?'🖨️ Printer':'🎮 Remote';document.getElementById('device_status').innerHTML=d.printer_ready?'🖨️ Printer Ready':(d.usb_hid_ready||d.ble_ready)?'🎮 Remote Ready':'❌ Not Ready';document.getElementById('ip_display').innerText=d.ip;document.getElementById('wifi_display').innerText=d.ssid;document.getElementById('heap_display').innerText=d.heap;});},3000);";
         html += "window.onload=()=>{connectWS();loadWiFiList();};</script></head><body><div class='container'>";
-        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.2</h1>";
+        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.2.3</h1>";
         html += "<div class='mode-switch'><button class='mode-btn printer" + String(currentWorkMode == MODE_PRINTER ? " active" : "") + "' onclick='switchMode(\"printer\")'>🖨️ 打印模式</button>";
         html += "<button class='mode-btn remote" + String(currentWorkMode == MODE_REMOTE ? " active" : "") + "' onclick='switchMode(\"remote\")'>🎮 远控模式</button></div>";
         html += "<div class='card'><h3>📊 系统状态</h3><div class='status-grid'>";
@@ -756,7 +759,7 @@ void setupWebServer() {
         html += "<div class='printer-panel'><div class='card'><h3>🖨️ 打印模式</h3><p>RAW 端口：<strong>" + String(PRINT_PORT) + "</strong></p><p>Windows 添加打印机：Standard TCP/IP Port → ESP32 IP → 端口 " + String(PRINT_PORT) + "</p></div></div>";
         html += "<div class='remote-panel'><div class='card'><h3>🎮 远控模式</h3>";
         html += "<div class='modifier-row'><div class='modifier' id='mod_ctrl' onclick='toggleModifier(\"ctrl\")'>Ctrl</div><div class='modifier' id='mod_alt' onclick='toggleModifier(\"alt\")'>Alt</div><div class='modifier' id='mod_shift' onclick='toggleModifier(\"shift\")'>Shift</div><div class='modifier' id='mod_gui' onclick='toggleModifier(\"gui\")'>Win</div></div>";
-        html += "<div class='text-input'><input type='text' id='textInput' placeholder='输入文本后点击发送...'><button class='primary' onclick='sendText()'>📤 发送</button></div><div class='keyboard'>";
+        html += "<div class='text-input'><input type='text' id='textInput' placeholder='仅支持英文/数字/符号，中文请切换电脑输入法后敲拼音'><button class='primary' onclick='sendText()'>📤 发送</button></div><div class='keyboard'>";
         for(int i=1;i<=10;i++) html += "<div class='key' onclick='sendChar(\"" + String(i%10) + "\")'>" + String(i%10) + "</div>";
         const char* keys[] = {"q","w","e","r","t","y","u","i","o","p","a","s","d","f","g","h","j","k","l","z","x","c","v","b","n","m"};
         for(auto& k : keys) html += "<div class='key' onclick='sendChar(\"" + String(k) + "\")'>" + String(k) + "</div>";
@@ -858,7 +861,7 @@ void setupWebServer() {
 void setup() {
     Serial.begin(115200); 
     delay(1000);
-    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.2 ===\n");
+    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.2.3 ===\n");
     
     prefs.begin("usb_bridge", false); 
     loadWiFiConfigs();
