@@ -1,5 +1,5 @@
 ﻿/**
- * ESP32-S3 双模式 USB 桥接器 v5.2.1 - 完整修正版
+ * ESP32-S3 双模式 USB 桥接器 v5.2.2 - 完整修正版
  * 
  * 模式1 - 打印模式：USB打印机 → 网络打印（RAW端口9100）
  * 模式2 - 远控模式：模拟键盘（USB有线 + 蓝牙无线）远程控制电脑
@@ -107,7 +107,6 @@ volatile bool ctrlPressed = false;
 volatile bool altPressed = false;
 volatile bool shiftPressed = false;
 volatile bool guiPressed = false;
-volatile bool guiComboUsed = false;  // Win 点亮期间是否搭配过其他键
 
 struct KeyMapping { const char* name; uint8_t key; };
 KeyMapping keyMap[] = {
@@ -453,8 +452,37 @@ void sendRemoteKeyPress(uint8_t keycode) {
     }
 }
 
+uint8_t currentModifierBits() {
+    uint8_t m = 0;
+    if (ctrlPressed)  m |= 0x01;
+    if (shiftPressed) m |= 0x02;
+    if (altPressed)   m |= 0x04;
+    if (guiPressed)   m |= 0x08;
+    return m;
+}
+
+void sendBleRawReport(uint8_t modifiers, uint8_t keycode) {
+    if (!bleReady || !bleKeyboard.isConnected()) return;
+    uint8_t report[8] = {modifiers, 0, keycode, 0, 0, 0, 0, 0};
+    bleKeyboard.sendReport((KeyReport*)report);
+}
+
+// 真实键盘语义：按下按键后松开，但修饰键保持按住状态
+void sendRemoteKeyTapHoldingModifiers(uint8_t keycode) {
+    if (xSemaphoreTake(hidMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (usbHidReady) {
+            sendUsbKeyPressWithModifiers(keycode, ctrlPressed, altPressed, shiftPressed, guiPressed);
+        } else {
+            uint8_t m = currentModifierBits();
+            sendBleRawReport(m, keycode);
+            delay(50);
+            sendBleRawReport(m, 0);  // 只松开按键，修饰键继续保持
+        }
+        xSemaphoreGive(hidMutex);
+    }
+}
+
 void sendRemoteKeyPressWithModifiers(uint8_t keycode, bool ctrl, bool alt, bool shift, bool gui) {
-    if (gui && keycode != 0) guiComboUsed = true;  // Win 与其他键组合过，松开时不再触发开始菜单
     if (xSemaphoreTake(hidMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         if (usbHidReady) {
             sendUsbKeyPressWithModifiers(keycode, ctrl, alt, shift, gui);
@@ -485,7 +513,7 @@ void handleRemoteCommand(JsonObject& cmd) {
         for (int i = 0; i < keyMapSize; i++) {
             if (keyName == keyMap[i].name) { 
                 if (ctrlPressed || altPressed || shiftPressed || guiPressed) {
-                    sendRemoteKeyPressWithModifiers(keyMap[i].key, ctrlPressed, altPressed, shiftPressed, guiPressed);
+                    sendRemoteKeyTapHoldingModifiers(keyMap[i].key);
                 } else {
                     sendRemoteKeyPress(keyMap[i].key);
                 }
@@ -507,7 +535,7 @@ void handleRemoteCommand(JsonObject& cmd) {
             
             if (keycode) {
                 if (ctrlPressed || altPressed || shiftPressed || guiPressed) {
-                    sendRemoteKeyPressWithModifiers(keycode, ctrlPressed, altPressed, shiftPressed, guiPressed);
+                    sendRemoteKeyTapHoldingModifiers(keycode);
                 } else {
                     sendRemoteKeyPress(keycode);
                 }
@@ -520,17 +548,15 @@ void handleRemoteCommand(JsonObject& cmd) {
     else if (type == "modifier") {
         String mod = cmd["modifier"]; 
         bool pressed = cmd["pressed"];
-        if (mod == "ctrl") ctrlPressed = pressed; 
+        if (mod == "ctrl") ctrlPressed = pressed;
         else if (mod == "alt") altPressed = pressed;
-        else if (mod == "shift") shiftPressed = pressed; 
-        else if (mod == "gui") {
-            guiPressed = pressed;
-            if (pressed) {
-                guiComboUsed = false;  // 点亮时重置组合标记
-            } else if (!guiComboUsed) {
-                // 点亮期间未搭配其他键 → 视为单击 Win，打开开始菜单
-                sendRemoteKeyPressWithModifiers(0, false, false, false, true);
-            }
+        else if (mod == "shift") shiftPressed = pressed;
+        else if (mod == "gui") guiPressed = pressed;
+        // 真实键盘语义：修饰键按下/松开立即上报，支持 Shift 单击切换中英文、
+        // Ctrl+Shift / Alt+Shift 切换输入法、Win 单击打开开始菜单
+        if (xSemaphoreTake(hidMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            if (!usbHidReady) sendBleRawReport(currentModifierBits(), 0);
+            xSemaphoreGive(hidMutex);
         }
     } 
     else if (type == "combined") {
@@ -542,7 +568,7 @@ void handleRemoteCommand(JsonObject& cmd) {
         else if (keyName == "a") keyCode = HID_KEY_A;
         else if (keyName == "z") keyCode = HID_KEY_Z; 
         else if (keyName == "r") keyCode = HID_KEY_R;
-        if (keyCode) sendRemoteKeyPressWithModifiers(keyCode, ctrlPressed, altPressed, shiftPressed, guiPressed);
+        if (keyCode) sendRemoteKeyTapHoldingModifiers(keyCode);
     } 
     else if (type == "media") {
         String mediaKey = cmd["media"];
