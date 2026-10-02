@@ -407,9 +407,14 @@ void sendUsbString(const char* str) {
 }
 
 // ====================== 蓝牙 HID ======================
+// 注意：BleKeyboard.write(uint8_t) 接收 ASCII，原始 HID 键码必须走 sendReport
 void sendBleKeyPress(uint8_t keycode) { 
     if (bleReady && bleKeyboard.isConnected()) {
-        bleKeyboard.write(keycode);
+        uint8_t report[8] = {0, 0, keycode, 0, 0, 0, 0, 0};
+        bleKeyboard.sendReport((KeyReport*)report);
+        delay(50);
+        uint8_t emptyReport[8] = {0};
+        bleKeyboard.sendReport((KeyReport*)emptyReport);
     }
 }
 
@@ -518,12 +523,16 @@ void handleRemoteCommand(JsonObject& cmd) {
     } 
     else if (type == "media") {
         String mediaKey = cmd["media"];
-        if (mediaKey == "volup") sendRemoteKeyPress(HID_KEY_VOLUME_UP);
-        else if (mediaKey == "voldown") sendRemoteKeyPress(HID_KEY_VOLUME_DOWN);
-        else if (mediaKey == "mute") sendRemoteKeyPress(HID_KEY_MUTE);
-        else if (mediaKey == "playpause") sendRemoteKeyPress(HID_KEY_MEDIA_PLAY_PAUSE);
-        else if (mediaKey == "next") sendRemoteKeyPress(HID_KEY_MEDIA_NEXT_TRACK);
-        else if (mediaKey == "prev") sendRemoteKeyPress(HID_KEY_MEDIA_PREVIOUS_TRACK);
+        if (!bleReady || !bleKeyboard.isConnected()) return;
+        if (mediaKey == "volup") { bleKeyboard.write(KEY_MEDIA_VOLUME_UP); }
+        else if (mediaKey == "voldown") { bleKeyboard.write(KEY_MEDIA_VOLUME_DOWN); }
+        else if (mediaKey == "mute") { bleKeyboard.write(KEY_MEDIA_MUTE); }
+        else if (mediaKey == "playpause") { bleKeyboard.write(KEY_MEDIA_PLAY_PAUSE); }
+        else if (mediaKey == "next") { bleKeyboard.write(KEY_MEDIA_NEXT_TRACK); }
+        else if (mediaKey == "prev") { bleKeyboard.write(KEY_MEDIA_PREVIOUS_TRACK); }
+        delay(50);
+        MediaKeyReport empty = {0, 0};
+        bleKeyboard.write(empty);
     }
 }
 
