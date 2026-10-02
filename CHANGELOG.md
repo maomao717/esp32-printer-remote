@@ -1,5 +1,17 @@
 # 更新日志
 
+## v5.2-fix3（2026-10-02）
+
+### 修复：组合键（Ctrl+C 等）不生效
+
+**现象**：点亮 Ctrl 修饰键后点击字母键，电脑只收到字母本身，未执行组合操作。
+
+**根因**：`handleRemoteCommand` 的 `char`/`key` 分支始终调用不带修饰键的 `sendRemoteKeyPress`，忽略了修饰键状态。
+
+**修复**：在 `char`/`key` 分支中检测 `ctrlPressed`/`altPressed`/`shiftPressed`/`guiPressed`，激活时自动走 `sendRemoteKeyPressWithModifiers`。
+
+**验证通过**：普通字符、功能键（space/enter/backspace/esc）、媒体键（volup/voldown/mute/playpause/next/prev）、组合键（Ctrl+C/V、Shift+字母、Ctrl+Shift+T）全部正常。
+
 ## v5.2-fix2（2026-10-02）
 
 ### 修复：蓝牙远控按键全部错乱

@@ -482,7 +482,11 @@ void handleRemoteCommand(JsonObject& cmd) {
         String keyName = cmd["key"];
         for (int i = 0; i < keyMapSize; i++) {
             if (keyName == keyMap[i].name) { 
-                sendRemoteKeyPress(keyMap[i].key); 
+                if (ctrlPressed || altPressed || shiftPressed || guiPressed) {
+                    sendRemoteKeyPressWithModifiers(keyMap[i].key, ctrlPressed, altPressed, shiftPressed, guiPressed);
+                } else {
+                    sendRemoteKeyPress(keyMap[i].key);
+                }
                 break; 
             }
         }
@@ -491,12 +495,21 @@ void handleRemoteCommand(JsonObject& cmd) {
         String ch = cmd["char"]; 
         if (ch.length() == 1) {
             char c = ch[0];
-            if (c >= 'a' && c <= 'z') sendRemoteKeyPress(HID_KEY_A + (c - 'a'));
-            else if (c >= 'A' && c <= 'Z') sendRemoteKeyPressWithModifiers(HID_KEY_A + (c - 'A'), false, false, true, false);
-            else if (c >= '1' && c <= '9') sendRemoteKeyPress(HID_KEY_1 + (c - '1'));
-            else if (c == '0') sendRemoteKeyPress(HID_KEY_0);
-            else if (c == ' ') sendRemoteKeyPress(HID_KEY_SPACE);
-            else if (c == '\n') sendRemoteKeyPress(HID_KEY_ENTER);
+            uint8_t keycode = 0;
+            if (c >= 'a' && c <= 'z') keycode = HID_KEY_A + (c - 'a');
+            else if (c >= 'A' && c <= 'Z') keycode = HID_KEY_A + (c - 'A');
+            else if (c >= '1' && c <= '9') keycode = HID_KEY_1 + (c - '1');
+            else if (c == '0') keycode = HID_KEY_0;
+            else if (c == ' ') keycode = HID_KEY_SPACE;
+            else if (c == '\n') keycode = HID_KEY_ENTER;
+            
+            if (keycode) {
+                if (ctrlPressed || altPressed || shiftPressed || guiPressed) {
+                    sendRemoteKeyPressWithModifiers(keycode, ctrlPressed, altPressed, shiftPressed, guiPressed);
+                } else {
+                    sendRemoteKeyPress(keycode);
+                }
+            }
         }
     } 
     else if (type == "text") { 
