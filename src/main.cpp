@@ -649,11 +649,16 @@ void initRemoteMode() {
     
     usbHidReady = false;  // 强制使用蓝牙
     
+    // PnP 版本跟随固件内容变化，防止 Windows 缓存旧 HID 描述符导致刷机后需手动删配对
+    uint32_t sketchHash = ESP.getSketchMD5().length() > 0 ? 
+        (uint32_t)strtoul(ESP.getSketchMD5().substring(0, 6).c_str(), NULL, 16) : 0x0210;
+    bleKeyboard.set_version((uint16_t)(sketchHash & 0xFFFF));
+    
     bleKeyboard.begin(); 
     bleReady = true;
     remoteReady = bleReady;
     
-    Serial.println("[Remote] BLE keyboard ready (USB HID disabled)");
+    Serial.printf("[Remote] BLE keyboard ready (USB HID disabled), PnP v=0x%04X\n", (uint16_t)(sketchHash & 0xFFFF));
 }
 
 // ====================== 网页服务器 ======================
