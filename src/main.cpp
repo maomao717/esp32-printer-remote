@@ -1,5 +1,5 @@
-﻿/**
- * ESP32-S3 双模式 USB 桥接器 v5.2.6 - 完整修正版
+/**
+ * ESP32-S3 双模式 USB 桥接器 v5.2.7 - 完整修正版
  * 
  * 模式1 - 打印模式：USB打印机 → 网络打印（RAW端口9100）
  * 模式2 - 远控模式：模拟键盘（USB有线 + 蓝牙无线）远程控制电脑
@@ -803,7 +803,7 @@ void initRemoteMode() {
 void setupWebServer() {
     server.on("/", HTTP_GET, []() {
         String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1'>";
-        html += "<title>ESP32 双模式桥接器 v5.2.6</title><style>";
+        html += "<title>ESP32 双模式桥接器 v5.2.7</title><style>";
         html += "*{margin:0;padding:0;box-sizing:border-box;}";
         html += "body{font-family:'Segoe UI',Arial,sans-serif;background:linear-gradient(135deg,#1a1a2e,#16213e);min-height:100vh;color:#eee;}";
         html += ".container{max-width:1200px;margin:0 auto;padding:20px;}h1{text-align:center;margin-bottom:30px;color:#00d4ff;}";
@@ -823,7 +823,8 @@ void setupWebServer() {
         html += ".remote-panel{display:" + String(currentWorkMode == MODE_REMOTE ? "block" : "none") + ";}";
         html += ".printer-panel{display:" + String(currentWorkMode == MODE_PRINTER ? "block" : "none") + ";}";
         html += ".keyboard{display:grid;grid-template-columns:repeat(10,1fr);gap:8px;margin-top:15px;}";
-        html += ".key{background:#2c3e50;padding:12px;text-align:center;border-radius:8px;cursor:pointer;transition:0.1s;}";
+        html += ".media-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(92px,1fr));gap:8px;margin-top:15px;}";
+        html += ".key{background:#2c3e50;padding:12px;text-align:center;border-radius:8px;cursor:pointer;transition:0.1s;min-width:0;word-break:break-all;}";
         html += ".key:active{background:#e67e22;transform:scale(0.95);}.key.wide{grid-column:span 2;}";
         html += ".modifier-row{display:flex;gap:10px;margin-bottom:15px;}";
         html += ".modifier{background:#34495e;padding:10px 15px;border-radius:8px;cursor:pointer;}.modifier.active{background:#e67e22;}";
@@ -834,7 +835,7 @@ void setupWebServer() {
         html += ".wifi-table td input{padding:5px 8px;width:140px;margin-right:6px;}";
         html += ".wifi-add{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:10px;}.wifi-add select{min-width:270px;}";
         html += ".reboot-tip{display:none;margin-top:12px;padding:10px 12px;background:rgba(243,156,18,.18);border:1px solid #f39c12;border-radius:8px;line-height:1.6;}";
-        html += "@media(max-width:768px){.keyboard{grid-template-columns:repeat(5,1fr);}}";
+        html += "@media(max-width:768px){.keyboard{grid-template-columns:repeat(5,1fr);}.key{padding:10px 4px;font-size:13px;}.media-row{grid-template-columns:repeat(auto-fit,minmax(80px,1fr));}}";
         html += "</style><script>";
         html += "let ws=null;";
         html += "function connectWS(){ws=new WebSocket('ws://'+window.location.hostname+':81');ws.onopen=()=>console.log('WS ok');ws.onclose=()=>setTimeout(connectWS,3000);}";
@@ -866,7 +867,7 @@ void setupWebServer() {
         html += "function waitReboot(){let tip=document.getElementById('rebootTip');tip.style.display='block';tip.innerHTML='&#9203; 已保存，设备正在重启并尝试连接该网络，请不要关闭页面，恢复后将自动刷新……';let sec=0;let timer=setInterval(()=>{sec+=2;let ctrl=new AbortController();setTimeout(()=>ctrl.abort(),3000);fetch('/api/status',{cache:'no-store',signal:ctrl.signal}).then(r=>r.json()).then(d=>{clearInterval(timer);tip.innerHTML='&#9989; 设备已上线，IP：'+d.ip+'，正在刷新页面……';setTimeout(()=>location.reload(),1000);}).catch(()=>{if(sec>=70){clearInterval(timer);tip.innerHTML+='<br>&#9888;&#65039; 70 秒内未发现设备：若新网络与当前不同，请把手机/电脑切换到该网络后访问设备新 IP（也可在串口日志或路由器中查看）。';}});},2000);}";
         html += "setInterval(()=>{fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('mode_display').innerText=d.mode==='printer'?'🖨️ Printer':'🎮 Remote';document.getElementById('device_status').innerHTML=d.printer_ready?'🖨️ 打印机已连接':(d.mode==='remote'?(d.usb_hid_ready?'🔌 有线已连接 ':'')+(d.ble_connected?'🔵 蓝牙已连接':(d.usb_hid_ready?'':'⏳ 等待连接')):'❌ Not Ready');document.getElementById('ip_display').innerText=d.ip;document.getElementById('wifi_display').innerText=d.ssid;document.getElementById('heap_display').innerText=d.heap;});},3000);";
         html += "window.onload=()=>{connectWS();loadSavedWifi();scanWifi();};</script></head><body><div class='container'>";
-        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.2.6</h1>";
+        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.2.7</h1>";
         html += "<div class='mode-switch'><button class='mode-btn printer" + String(currentWorkMode == MODE_PRINTER ? " active" : "") + "' onclick='switchMode(\"printer\")'>🖨️ 打印模式</button>";
         html += "<button class='mode-btn remote" + String(currentWorkMode == MODE_REMOTE ? " active" : "") + "' onclick='switchMode(\"remote\")'>🎮 远控模式</button></div>";
         html += "<div class='card'><h3>📊 系统状态</h3><div class='status-grid'>";
@@ -885,7 +886,7 @@ void setupWebServer() {
         for(auto& k : keys) html += "<div class='key' onclick='sendChar(\"" + String(k) + "\")'>" + String(k) + "</div>";
         const char* funcs[] = {"space","enter","tab","esc","backspace","del","up","down","left","right"};
         for(auto& f : funcs) html += "<div class='key wide' onclick='sendKey(\"" + String(f) + "\")'>" + String(f) + "</div>";
-        html += "</div><div style='margin-top:15px;'><h4>🎵 媒体控制</h4><div class='keyboard'>";
+        html += "</div><div style='margin-top:15px;'><h4>🎵 媒体控制</h4><div class='media-row'>";
         const char* media[] = {"volup","voldown","mute","playpause","next","prev"};
         for(auto& m : media) html += "<div class='key' onclick='sendMedia(\"" + String(m) + "\")'>" + String(m) + "</div>";
         html += "</div></div></div></div>";
@@ -1023,7 +1024,7 @@ void setupWebServer() {
 void setup() {
     Serial.begin(115200); 
     delay(1000);
-    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.2.6 ===\n");
+    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.2.7 ===\n");
     
     prefs.begin("usb_bridge", false); 
     loadWiFiConfigs();
