@@ -1,5 +1,5 @@
-/**
- * ESP32-S3 双模式 USB 桥接器 v5.2.7 - 完整修正版
+﻿/**
+ * ESP32-S3 双模式 USB 桥接器 v5.2.8 - 完整修正版
  * 
  * 模式1 - 打印模式：USB打印机 → 网络打印（RAW端口9100）
  * 模式2 - 远控模式：模拟键盘（USB有线 + 蓝牙无线）远程控制电脑
@@ -792,7 +792,7 @@ void initRemoteMode() {
     // 加密连接失败重试（表现为蓝牙每 1-2 秒连接/断开，并干扰 WiFi 扫描）。
 
     BLEDevice::setCustomGapHandler(bleGapDiagHandler);
-    bleKeyboard.begin(); 
+    bleKeyboard.begin();
     bleReady = true;
     remoteReady = true;
 
@@ -803,7 +803,7 @@ void initRemoteMode() {
 void setupWebServer() {
     server.on("/", HTTP_GET, []() {
         String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1'>";
-        html += "<title>ESP32 双模式桥接器 v5.2.7</title><style>";
+        html += "<title>ESP32 双模式桥接器 v5.2.8</title><style>";
         html += "*{margin:0;padding:0;box-sizing:border-box;}";
         html += "body{font-family:'Segoe UI',Arial,sans-serif;background:linear-gradient(135deg,#1a1a2e,#16213e);min-height:100vh;color:#eee;}";
         html += ".container{max-width:1200px;margin:0 auto;padding:20px;}h1{text-align:center;margin-bottom:30px;color:#00d4ff;}";
@@ -843,7 +843,7 @@ void setupWebServer() {
         html += "function sendKey(k){sendCmd({type:'key',key:k});}function sendChar(c){sendCmd({type:'char',char:c});}";
         html += "function sendText(){let t=document.getElementById('textInput').value;if(t){sendCmd({type:'text',text:t});document.getElementById('textInput').value='';}}";
         html += "function toggleModifier(m){let b=document.getElementById('mod_'+m);let a=b.classList.toggle('active');sendCmd({type:'modifier',modifier:m,pressed:a});}";
-        html += "function sendCombined(k){sendCmd({type:'combined',key:k});}function sendMedia(k){sendCmd({type:'media',media:k});}";
+        html += "function sendCombined(k){sendCmd({type:'combined',key:k});}function sendMedia(k){sendCmd({type:'media',media:k});}function clearBleBonds(){if(!confirm('确定清除设备端蓝牙绑定？设备将重启，之后需在电脑端删除 ESP32 Remote 并重新配对。'))return;fetch('/api/ble/clearbonds').then(()=>alert('设备正在重启，请稍后重新配对')).catch(()=>alert('请求失败'));}";
         html += "function switchMode(m){if(confirm('切换模式需要重启设备，确定？'))fetch('/api/mode?mode='+m).then(()=>{alert('设备正在重启，约 3 秒后自动刷新');setTimeout(()=>location.reload(),3000);});}";
         html += "function reboot(){if(confirm('Reboot?'))fetch('/api/reboot');}";
         // ---- WiFi 管理 ----
@@ -867,7 +867,7 @@ void setupWebServer() {
         html += "function waitReboot(){let tip=document.getElementById('rebootTip');tip.style.display='block';tip.innerHTML='&#9203; 已保存，设备正在重启并尝试连接该网络，请不要关闭页面，恢复后将自动刷新……';let sec=0;let timer=setInterval(()=>{sec+=2;let ctrl=new AbortController();setTimeout(()=>ctrl.abort(),3000);fetch('/api/status',{cache:'no-store',signal:ctrl.signal}).then(r=>r.json()).then(d=>{clearInterval(timer);tip.innerHTML='&#9989; 设备已上线，IP：'+d.ip+'，正在刷新页面……';setTimeout(()=>location.reload(),1000);}).catch(()=>{if(sec>=70){clearInterval(timer);tip.innerHTML+='<br>&#9888;&#65039; 70 秒内未发现设备：若新网络与当前不同，请把手机/电脑切换到该网络后访问设备新 IP（也可在串口日志或路由器中查看）。';}});},2000);}";
         html += "setInterval(()=>{fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('mode_display').innerText=d.mode==='printer'?'🖨️ Printer':'🎮 Remote';document.getElementById('device_status').innerHTML=d.printer_ready?'🖨️ 打印机已连接':(d.mode==='remote'?(d.usb_hid_ready?'🔌 有线已连接 ':'')+(d.ble_connected?'🔵 蓝牙已连接':(d.usb_hid_ready?'':'⏳ 等待连接')):'❌ Not Ready');document.getElementById('ip_display').innerText=d.ip;document.getElementById('wifi_display').innerText=d.ssid;document.getElementById('heap_display').innerText=d.heap;});},3000);";
         html += "window.onload=()=>{connectWS();loadSavedWifi();scanWifi();};</script></head><body><div class='container'>";
-        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.2.7</h1>";
+        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.2.8</h1>";
         html += "<div class='mode-switch'><button class='mode-btn printer" + String(currentWorkMode == MODE_PRINTER ? " active" : "") + "' onclick='switchMode(\"printer\")'>🖨️ 打印模式</button>";
         html += "<button class='mode-btn remote" + String(currentWorkMode == MODE_REMOTE ? " active" : "") + "' onclick='switchMode(\"remote\")'>🎮 远控模式</button></div>";
         html += "<div class='card'><h3>📊 系统状态</h3><div class='status-grid'>";
@@ -889,7 +889,7 @@ void setupWebServer() {
         html += "</div><div style='margin-top:15px;'><h4>🎵 媒体控制</h4><div class='media-row'>";
         const char* media[] = {"volup","voldown","mute","playpause","next","prev"};
         for(auto& m : media) html += "<div class='key' onclick='sendMedia(\"" + String(m) + "\")'>" + String(m) + "</div>";
-        html += "</div></div></div></div>";
+        html += "</div></div><div style='margin-top:15px;'><h4>🔵 蓝牙配对</h4><button class='danger' onclick='clearBleBonds()'>🧹 清除设备端蓝牙绑定并重启</button><p style='margin-top:8px;font-size:13px;color:#aaa;'>用于电脑删除配对后出现「其他设备」/反复重连时：点此 → 电脑端删除 ESP32 Remote → 重新搜索配对</p></div></div></div>";
         html += "<div class='card'><h3>📶 WiFi 管理</h3>";
         html += "<h4 style='margin:4px 0 10px;color:#8be9fd;'>已保存的网络</h4><div id='savedWifi'>加载中...</div>";
         html += "<button class='danger' onclick='clearWifi()'>🗑️ 清空全部</button>";
@@ -1010,12 +1010,30 @@ void setupWebServer() {
         server.send(200, "application/json", "{\"status\":\"ok\"}"); 
     });
     
-    server.on("/api/reboot", HTTP_GET, []() { 
-        server.send(200, "application/json", "{\"status\":\"rebooting\"}"); 
-        delay(100); 
-        ESP.restart(); 
+    server.on("/api/reboot", HTTP_GET, []() {
+        server.send(200, "application/json", "{\"status\":\"rebooting\"}");
+        delay(100);
+        ESP.restart();
     });
-    
+
+    // 清除设备端蓝牙绑定并重启。
+    // 电脑端"删除设备"只清 Windows 侧，NVS bt_config 里旧 LTK 仍在，
+    // 之后电脑会持旧 LTK 发起加密连接→失败→断开→重连（每 0.4s 一次）。
+    // 该操作需与电脑端删除设备 + 重新配对配合使用。
+    server.on("/api/ble/clearbonds", HTTP_GET, []() {
+        Preferences btPrefs;
+        bool cleared = false;
+        if (btPrefs.begin("bt_config", false)) {
+            btPrefs.clear();
+            btPrefs.end();
+            cleared = true;
+        }
+        Serial.println("[BLE] 已清除设备端绑定（用户通过网页触发），即将重启");
+        server.send(200, "application/json", cleared ? "{\"status\":\"ok\"}" : "{\"status\":\"error\"}");
+        delay(300);
+        ESP.restart();
+    });
+
     server.begin();
     Serial.println("[Web] Web server started");
 }
@@ -1024,7 +1042,7 @@ void setupWebServer() {
 void setup() {
     Serial.begin(115200); 
     delay(1000);
-    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.2.7 ===\n");
+    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.2.8 ===\n");
     
     prefs.begin("usb_bridge", false); 
     loadWiFiConfigs();
@@ -1064,6 +1082,20 @@ void loop() {
         if (bleConnected != lastBleConnected) {
             Serial.printf("[BLE] 连接状态变化: %s（空闲堆 %u）\n",
                 bleConnected ? "已连接" : "已断开", ESP.getFreeHeap());
+            // 打印当前配对设备列表（用于定位是哪台主机在反复重连）
+            int bondCount = esp_ble_get_bond_device_num();
+            Serial.printf("[BLE] 已配对设备数: %d\n", bondCount);
+            if (bondCount > 0) {
+                esp_ble_bond_dev_t* list = (esp_ble_bond_dev_t*)malloc(sizeof(esp_ble_bond_dev_t) * bondCount);
+                if (list && esp_ble_get_bond_device_list(&bondCount, list) == ESP_OK) {
+                    for (int i = 0; i < bondCount; i++) {
+                        uint8_t* m = list[i].bd_addr;
+                        Serial.printf("[BLE]   配对[%d] MAC=%02X:%02X:%02X:%02X:%02X:%02X\n",
+                            i, m[0], m[1], m[2], m[3], m[4], m[5]);
+                    }
+                }
+                if (list) free(list);
+            }
             lastBleConnected = bleConnected;
         }
     }
