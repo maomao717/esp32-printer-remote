@@ -1,10 +1,11 @@
 ﻿/**
- * ESP32-S3 双模式 USB 桥接器 v5.2.5 - 完整修正版
+ * ESP32-S3 双模式 USB 桥接器 v5.2.6 - 完整修正版
  * 
  * 模式1 - 打印模式：USB打印机 → 网络打印（RAW端口9100）
  * 模式2 - 远控模式：模拟键盘（USB有线 + 蓝牙无线）远程控制电脑
  */
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <WebServer.h>
 #include <WebSocketsServer.h>
 #include <DNSServer.h>
@@ -190,6 +191,27 @@ void addWiFiNetwork(String ssid, String password) {
 void clearAllWiFi() { 
     savedNetworkCount = 0; 
     saveWiFiConfigs(); 
+}
+
+// 按 SSID 删除单个已保存网络，后续元素前移并清理 NVS 残留键
+bool removeWiFiNetwork(const String& ssid) {
+    int found = -1;
+    for (int i = 0; i < savedNetworkCount; i++) {
+        if (savedNetworks[i].ssid == ssid) { found = i; break; }
+    }
+    if (found < 0) return false;
+
+    for (int i = found; i < savedNetworkCount - 1; i++) {
+        savedNetworks[i] = savedNetworks[i + 1];
+    }
+    savedNetworkCount--;
+    savedNetworks[savedNetworkCount].ssid = "";
+    savedNetworks[savedNetworkCount].password = "";
+    saveWiFiConfigs();
+    // saveWiFiConfigs 只写到 count-1，显式清掉被移出位置的旧键
+    prefs.remove(("wifi_" + String(savedNetworkCount) + "_ssid").c_str());
+    prefs.remove(("wifi_" + String(savedNetworkCount) + "_pwd").c_str());
+    return true;
 }
 
 // ====================== USB 传输回调 ======================
@@ -765,23 +787,12 @@ void initRemoteMode() {
         (uint32_t)strtoul(ESP.getSketchMD5().substring(0, 6).c_str(), NULL, 16) : 0x0210;
     bleKeyboard.set_version((uint16_t)(sketchHash & 0xFFFF));
 
-    // v5.2.5 一次性迁移：清除设备端旧的蓝牙绑定密钥。
-    // 电脑端"删除设备"只清了电脑侧，ESP32 NVS（bt_config）里的旧 LTK/IRK 仍在，
-    // 会导致重新配对后 SMP 状态不一致、Windows 反复重连且把设备归为"其他设备"。
-    if (!prefs.getBool("ble_bond_cleared_525", false)) {
-        Preferences btPrefs;
-        if (btPrefs.begin("bt_config", false)) {
-            btPrefs.clear();
-            btPrefs.end();
-            Serial.println("[BLE] 已清除设备端旧蓝牙绑定（一次性迁移）");
-        }
-        prefs.putBool("ble_bond_cleared_525", true);
-    }
+    // v5.2.5 曾在此一次性清空 NVS bt_config 旧绑定（已完成）。
+    // 不能保留为每次启动执行：设备端绑定被清空后，电脑端旧绑定仍会反复发起
+    // 加密连接失败重试（表现为蓝牙每 1-2 秒连接/断开，并干扰 WiFi 扫描）。
 
     BLEDevice::setCustomGapHandler(bleGapDiagHandler);
-    Serial.printf("[BLE] init 前空闲堆: %u bytes\n", ESP.getFreeHeap());
     bleKeyboard.begin(); 
-    Serial.printf("[BLE] init 后空闲堆: %u bytes\n", ESP.getFreeHeap());
     bleReady = true;
     remoteReady = true;
 
@@ -792,7 +803,7 @@ void initRemoteMode() {
 void setupWebServer() {
     server.on("/", HTTP_GET, []() {
         String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1'>";
-        html += "<title>ESP32 双模式桥接器 v5.2.5</title><style>";
+        html += "<title>ESP32 双模式桥接器 v5.2.6</title><style>";
         html += "*{margin:0;padding:0;box-sizing:border-box;}";
         html += "body{font-family:'Segoe UI',Arial,sans-serif;background:linear-gradient(135deg,#1a1a2e,#16213e);min-height:100vh;color:#eee;}";
         html += ".container{max-width:1200px;margin:0 auto;padding:20px;}h1{text-align:center;margin-bottom:30px;color:#00d4ff;}";
@@ -817,6 +828,12 @@ void setupWebServer() {
         html += ".modifier-row{display:flex;gap:10px;margin-bottom:15px;}";
         html += ".modifier{background:#34495e;padding:10px 15px;border-radius:8px;cursor:pointer;}.modifier.active{background:#e67e22;}";
         html += ".text-input{display:flex;gap:10px;margin-bottom:15px;}.text-input input{flex:1;}";
+        html += ".wifi-table{width:100%;border-collapse:collapse;margin-bottom:12px;}";
+        html += ".wifi-table th,.wifi-table td{padding:8px 10px;border-bottom:1px solid rgba(255,255,255,.15);text-align:left;vertical-align:middle;}";
+        html += ".wifi-table th{color:#00d4ff;font-size:13px;}.wifi-table button{margin-right:6px;padding:4px 10px;font-size:12px;}";
+        html += ".wifi-table td input{padding:5px 8px;width:140px;margin-right:6px;}";
+        html += ".wifi-add{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:10px;}.wifi-add select{min-width:270px;}";
+        html += ".reboot-tip{display:none;margin-top:12px;padding:10px 12px;background:rgba(243,156,18,.18);border:1px solid #f39c12;border-radius:8px;line-height:1.6;}";
         html += "@media(max-width:768px){.keyboard{grid-template-columns:repeat(5,1fr);}}";
         html += "</style><script>";
         html += "let ws=null;";
@@ -828,13 +845,28 @@ void setupWebServer() {
         html += "function sendCombined(k){sendCmd({type:'combined',key:k});}function sendMedia(k){sendCmd({type:'media',media:k});}";
         html += "function switchMode(m){if(confirm('切换模式需要重启设备，确定？'))fetch('/api/mode?mode='+m).then(()=>{alert('设备正在重启，约 3 秒后自动刷新');setTimeout(()=>location.reload(),3000);});}";
         html += "function reboot(){if(confirm('Reboot?'))fetch('/api/reboot');}";
-        html += "function loadWiFiList(){fetch('/api/networks').then(r=>r.json()).then(d=>{let h='</td><th>SSID</th><th>Signal</th><th>Action</th><tr>';d.forEach(n=>{if(n.ssid)h+=`<tr><td>${n.ssid}</td><td>${n.rssi}dBm</td><td><button onclick='connectWiFi(\"${n.ssid}\")'>Connect</button></td>`;});h+='</table>';document.getElementById('wifiList').innerHTML=h;});}";
-        html += "function connectWiFi(ssid){let p=prompt('Password for '+ssid+':');if(p){fetch('/api/wifi/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ssid:ssid,password:p})}).then(()=>{alert('Added, rebooting...');setTimeout(()=>location.reload(),3000);});}}";
-        html += "function addWiFi(){let s=document.getElementById('newSsid').value;let p=document.getElementById('newPwd').value;if(s){fetch('/api/wifi/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ssid:s,password:p})}).then(()=>location.reload());}}";
-        html += "function clearWiFi(){if(confirm('Clear all?'))fetch('/api/wifi/clear').then(()=>location.reload());}";
+        // ---- WiFi 管理 ----
+        html += "let savedWifi=[];let scannedWifi=[];";
+        html += "function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}";
+        html += "function escAttr(s){return esc(s).replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}";
+        // 已保存网络列表
+        html += "function loadSavedWifi(){fetch('/api/wifi/saved').then(r=>r.json()).then(list=>{savedWifi=list||[];let h='<table class=\\'wifi-table\\'><tr><th>SSID</th><th>密码</th><th style=\\'width:90px\\'>状态</th><th style=\\'width:180px\\'>操作</th></tr>';if(!savedWifi.length)h+='<tr><td colspan=\\'4\\' style=\\'text-align:center;color:#aaa\\'>暂无已保存的网络</td></tr>';savedWifi.forEach((n,i)=>{let mask=n.password?'&#8226;&#8226;&#8226;&#8226;&#8226;&#8226;':'（开放网络）';h+=`<tr><td>${esc(n.ssid)}</td><td id='pwdcell_${i}'>${mask}</td><td>${n.current?'<span class=\\'online\\'>&#9679; 已连接</span>':''}</td><td><button class=\\'warning\\' onclick='editPwd(${i})'>修改密码</button><button class=\\'danger\\' onclick='delWifi(${i})'>删除</button></td></tr>`;});h+='</table>';document.getElementById('savedWifi').innerHTML=h;});}";
+        html += "function editPwd(i){let n=savedWifi[i];let cell=document.getElementById('pwdcell_'+i);cell.innerHTML=`<input type='password' id='newPwd_${i}' value='${escAttr(n.password)}' autofocus><button class=\\'primary\\' onclick='savePwd(${i})'>保存</button><button onclick='loadSavedWifi()'>取消</button>`;document.getElementById('newPwd_'+i).focus();}";
+        html += "function savePwd(i){let n=savedWifi[i];let p=document.getElementById('newPwd_'+i).value;fetch('/api/wifi/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ssid:n.ssid,password:p})}).then(r=>{if(r.ok)loadSavedWifi();else alert('保存失败');}).catch(()=>alert('保存失败'));}";
+        html += "function delWifi(i){let n=savedWifi[i];if(!confirm('确定删除已保存的网络「'+n.ssid+'」？'))return;fetch('/api/wifi/remove',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ssid:n.ssid})}).then(r=>{if(r.ok)loadSavedWifi();else alert('删除失败');}).catch(()=>alert('删除失败'));}";
+        html += "function clearWifi(){if(confirm('确定清空全部已保存的 WiFi？'))fetch('/api/wifi/clear').then(()=>loadSavedWifi());}";
+        // 扫描周边热点（后端同步扫描，单个请求约 3~10 秒）
+        html += "function scanWifi(){let sel=document.getElementById('scanSelect');sel.innerHTML='<option value=\\'\\'>正在扫描，约需 3~10 秒...</option>';let ctrl=new AbortController();setTimeout(()=>ctrl.abort(),25000);fetch('/api/networks',{signal:ctrl.signal}).then(r=>r.json()).then(d=>{let raw=(d||[]).filter(x=>x.ssid);let m={};raw.forEach(n=>{if(!m[n.ssid]||n.rssi>m[n.ssid].rssi)m[n.ssid]=n;});scannedWifi=Object.keys(m).map(k=>m[k]).sort((a,b)=>b.rssi-a.rssi);if(!scannedWifi.length){sel.innerHTML='<option value=\\'\\'>未发现热点，点击重新扫描</option>';return;}sel.innerHTML='<option value=\\'\\'>— 选择要连接的热点 —</option>'+scannedWifi.map((n,k)=>`<option value='${k}'>${n.encrypted?'&#128274;':'&#128275;'} ${esc(n.ssid)}（${n.rssi}dBm）</option>`).join('');onScanPick();}).catch(()=>{sel.innerHTML='<option value=\\'\\'>扫描失败/超时，点击重新扫描</option>';});}";
+        html += "function onScanPick(){let sel=document.getElementById('scanSelect');let pwd=document.getElementById('scanPwd');let n=(sel.value==='')?null:scannedWifi[sel.value];if(!n){pwd.disabled=false;pwd.value='';return;}let hit=savedWifi.find(x=>x.ssid===n.ssid);pwd.value=hit?hit.password:'';if(!n.encrypted){pwd.value='';pwd.disabled=true;}else pwd.disabled=false;}";
+        html += "function showManualSsid(){document.getElementById('scanPickWrap').style.display='none';document.getElementById('manualWrap').style.display='flex';document.getElementById('scanPwd').disabled=false;}";
+        html += "function hideManualSsid(){document.getElementById('manualWrap').style.display='none';document.getElementById('scanPickWrap').style.display='flex';onScanPick();}";
+        // 保存选中/手动输入的网络并重启连接
+        html += "function connectPicked(){let manual=document.getElementById('manualWrap').style.display!=='none';let ssid='';if(manual){ssid=document.getElementById('manualSsid').value.trim();}else{let sel=document.getElementById('scanSelect');if(sel.value===''){alert('请先下拉选择热点，或点“手动输入”添加隐藏网络');return;}ssid=scannedWifi[sel.value].ssid;}if(!ssid){alert('SSID 不能为空');return;}let p=document.getElementById('scanPwd').value;fetch('/api/wifi/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ssid:ssid,password:p})}).then(r=>{if(!r.ok){alert('保存失败');return;}fetch('/api/reboot').catch(()=>{});waitReboot();}).catch(()=>alert('保存失败'));}";
+        // 重启后轮询等待设备重新上线
+        html += "function waitReboot(){let tip=document.getElementById('rebootTip');tip.style.display='block';tip.innerHTML='&#9203; 已保存，设备正在重启并尝试连接该网络，请不要关闭页面，恢复后将自动刷新……';let sec=0;let timer=setInterval(()=>{sec+=2;let ctrl=new AbortController();setTimeout(()=>ctrl.abort(),3000);fetch('/api/status',{cache:'no-store',signal:ctrl.signal}).then(r=>r.json()).then(d=>{clearInterval(timer);tip.innerHTML='&#9989; 设备已上线，IP：'+d.ip+'，正在刷新页面……';setTimeout(()=>location.reload(),1000);}).catch(()=>{if(sec>=70){clearInterval(timer);tip.innerHTML+='<br>&#9888;&#65039; 70 秒内未发现设备：若新网络与当前不同，请把手机/电脑切换到该网络后访问设备新 IP（也可在串口日志或路由器中查看）。';}});},2000);}";
         html += "setInterval(()=>{fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('mode_display').innerText=d.mode==='printer'?'🖨️ Printer':'🎮 Remote';document.getElementById('device_status').innerHTML=d.printer_ready?'🖨️ 打印机已连接':(d.mode==='remote'?(d.usb_hid_ready?'🔌 有线已连接 ':'')+(d.ble_connected?'🔵 蓝牙已连接':(d.usb_hid_ready?'':'⏳ 等待连接')):'❌ Not Ready');document.getElementById('ip_display').innerText=d.ip;document.getElementById('wifi_display').innerText=d.ssid;document.getElementById('heap_display').innerText=d.heap;});},3000);";
-        html += "window.onload=()=>{connectWS();loadWiFiList();};</script></head><body><div class='container'>";
-        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.2.5</h1>";
+        html += "window.onload=()=>{connectWS();loadSavedWifi();scanWifi();};</script></head><body><div class='container'>";
+        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.2.6</h1>";
         html += "<div class='mode-switch'><button class='mode-btn printer" + String(currentWorkMode == MODE_PRINTER ? " active" : "") + "' onclick='switchMode(\"printer\")'>🖨️ 打印模式</button>";
         html += "<button class='mode-btn remote" + String(currentWorkMode == MODE_REMOTE ? " active" : "") + "' onclick='switchMode(\"remote\")'>🎮 远控模式</button></div>";
         html += "<div class='card'><h3>📊 系统状态</h3><div class='status-grid'>";
@@ -857,9 +889,16 @@ void setupWebServer() {
         const char* media[] = {"volup","voldown","mute","playpause","next","prev"};
         for(auto& m : media) html += "<div class='key' onclick='sendMedia(\"" + String(m) + "\")'>" + String(m) + "</div>";
         html += "</div></div></div></div>";
-        html += "<div class='card'><h3>📶 WiFi 管理</h3><div id='wifiList'>加载中...</div><hr><div style='display:flex;gap:10px;margin-top:10px;'>";
-        html += "<input type='text' id='newSsid' placeholder='SSID'><input type='password' id='newPwd' placeholder='密码'>";
-        html += "<button class='primary' onclick='addWiFi()'>添加</button><button class='danger' onclick='clearWiFi()'>清空全部</button></div></div>";
+        html += "<div class='card'><h3>📶 WiFi 管理</h3>";
+        html += "<h4 style='margin:4px 0 10px;color:#8be9fd;'>已保存的网络</h4><div id='savedWifi'>加载中...</div>";
+        html += "<button class='danger' onclick='clearWifi()'>🗑️ 清空全部</button>";
+        html += "<hr style='margin:16px 0;border:0;border-top:1px solid rgba(255,255,255,.15)'>";
+        html += "<h4 style='margin:4px 0 10px;color:#8be9fd;'>扫描并连接新网络</h4>";
+        html += "<div class='wifi-add'><div id='scanPickWrap'><select id='scanSelect' onchange='onScanPick()'><option value=''>点击右侧“扫描热点”开始</option></select> <button class='primary' onclick='scanWifi()'>🔄 扫描热点</button> <button onclick='showManualSsid()'>✏️ 手动输入</button></div>";
+        html += "<div class='wifi-add' id='manualWrap' style='display:none'><input type='text' id='manualSsid' placeholder='输入 SSID（隐藏网络）'> <button onclick='hideManualSsid()'>↩️ 返回选择</button></div>";
+        html += "<input type='password' id='scanPwd' placeholder='密码（开放网络留空）' autocomplete='off'>";
+        html += "<button class='primary' onclick='connectPicked()'>💾 保存并连接</button></div>";
+        html += "<div id='rebootTip' class='reboot-tip'></div></div>";
         html += "<div class='card'><button class='danger' onclick='reboot()'>🔄 重启设备</button></div></div></body></html>";
         server.send(200, "text/html", html);
     });
@@ -888,30 +927,33 @@ void setupWebServer() {
         } else server.send(400, "application/json", "{\"status\":\"error\"}");
     });
     
+    // WiFi 扫描：每次请求强制复位扫描状态机后做一次同步阻塞扫描。
+    // 实测 BLE 共存时 WIFI_SCAN_DONE 事件可能丢失，scanComplete() 长期卡在
+    // -2(RUNNING)，异步扫描永远拿不到结果，故先 esp_wifi_scan_stop + scanDelete
+    // 清掉残留状态，再同步扫描（3~10 秒返回）。低频用户操作，阻塞可接受。
     server.on("/api/networks", HTTP_GET, []() {
-        int n = WiFi.scanComplete();
         StaticJsonDocument<4096> doc; 
         JsonArray arr = doc.to<JsonArray>();
-        
-        if (n == -1) { 
-            WiFi.scanNetworks(true);  // 启动异步扫描
-            server.send(202, "application/json", "{\"status\":\"scanning\"}"); 
-            return; 
-        }
-        
-        if (n > 0) {
-            for (int i = 0; i < n && i < 30; i++) {
-                JsonObject obj = arr.createNestedObject();
-                obj["ssid"] = WiFi.SSID(i); 
-                obj["rssi"] = WiFi.RSSI(i);
-                obj["encrypted"] = WiFi.encryptionType(i) != WIFI_AUTH_OPEN;
-            }
+
+        esp_wifi_scan_stop();
+        WiFi.scanDelete();
+        delay(50);
+
+        // false=同步阻塞；show_hidden=false；active 扫描；每信道最长 300ms
+        int n = WiFi.scanNetworks(false, false, false, 300);
+        if (n < 0) n = 0;
+
+        for (int i = 0; i < n && i < 30; i++) {
+            JsonObject obj = arr.createNestedObject();
+            obj["ssid"] = WiFi.SSID(i); 
+            obj["rssi"] = WiFi.RSSI(i);
+            obj["encrypted"] = WiFi.encryptionType(i) != WIFI_AUTH_OPEN;
         }
         
         String response; 
         serializeJson(arr, response); 
         server.send(200, "application/json", response);
-        WiFi.scanDelete();  // 释放扫描资源
+        WiFi.scanDelete();  // 结果已交付，释放扫描资源
     });
     
     server.on("/api/wifi/add", HTTP_POST, []() {
@@ -930,6 +972,38 @@ void setupWebServer() {
         server.send(400, "application/json", "{\"status\":\"error\"}");
     });
     
+    // 已保存的 WiFi 列表（密码一并返回，供网页"修改密码"回填；设备仅在局域网内提供页面）
+    server.on("/api/wifi/saved", HTTP_GET, []() {
+        StaticJsonDocument<1024> doc;
+        JsonArray arr = doc.to<JsonArray>();
+        String currentSsid = (currentNetMode == MODE_WIFI_CLIENT && WiFi.status() == WL_CONNECTED)
+                                 ? WiFi.SSID() : String();
+        for (int i = 0; i < savedNetworkCount; i++) {
+            JsonObject obj = arr.createNestedObject();
+            obj["ssid"] = savedNetworks[i].ssid;
+            obj["password"] = savedNetworks[i].password;
+            obj["current"] = (savedNetworks[i].ssid == currentSsid);
+        }
+        String response;
+        serializeJson(arr, response);
+        server.send(200, "application/json", response);
+    });
+
+    // 删除单个已保存 WiFi：body {"ssid":"xxx"}
+    server.on("/api/wifi/remove", HTTP_POST, []() {
+        if (server.hasArg("plain")) {
+            StaticJsonDocument<256> doc;
+            if (!deserializeJson(doc, server.arg("plain"))) {
+                String ssid = doc["ssid"].as<String>();
+                if (ssid.length() > 0 && removeWiFiNetwork(ssid)) {
+                    server.send(200, "application/json", "{\"status\":\"ok\"}");
+                    return;
+                }
+            }
+        }
+        server.send(400, "application/json", "{\"status\":\"error\"}");
+    });
+
     server.on("/api/wifi/clear", HTTP_GET, []() { 
         clearAllWiFi(); 
         server.send(200, "application/json", "{\"status\":\"ok\"}"); 
@@ -949,7 +1023,7 @@ void setupWebServer() {
 void setup() {
     Serial.begin(115200); 
     delay(1000);
-    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.2.5 ===\n");
+    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.2.6 ===\n");
     
     prefs.begin("usb_bridge", false); 
     loadWiFiConfigs();

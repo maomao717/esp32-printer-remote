@@ -77,8 +77,8 @@ pio run -t upload --upload-port COMx   # COMx 替换为实际串口
 1. 烧录完成后，ESP32-S3 会创建热点：**ESP32-Bridge**，密码：`12345678`
 2. 手机/电脑连接该热点
 3. 浏览器访问 **`http://192.168.4.1`**
-4. 在"WiFi管理"中添加你家的WiFi信息
-5. 设备自动切换至内网模式，记下新的IP地址
+4. 在「WiFi 管理」中点击扫描，下拉选择你家的 WiFi 并输入密码（也可查看/修改/删除所有已保存的网络）
+5. 设备自动重启切换至内网模式，页面等待上线后自动刷新，记下新的 IP 地址
 
 
 ## 📱 使用指南
@@ -111,7 +111,7 @@ pio run -t upload --upload-port COMx   # COMx 替换为实际串口
 
 1. 切换至远控模式后，电脑蓝牙搜索 `ESP32 Remote` 并配对
 2. 网页状态显示「🔵 蓝牙已连接」即可使用
-3. 若曾删除配对后出现反复重连/被归类为「其他设备」：属设备端残留旧绑定所致，重新烧录最新固件（首启自动清绑定）或擦除 flash 后重新配对
+3. 配对信息在设备端永久保留，重启或重新烧录固件都不会丢失；若更换电脑后需要清理旧配对，可擦除 flash（`pio run -t erase`）后重新配对
 
 **网页虚拟键盘用法**：
 
@@ -128,7 +128,7 @@ pio run -t upload --upload-port COMx   # COMx 替换为实际串口
 | 状态仪表盘 | 当前模式、IP地址、WiFi信号、内存使用 |
 | 打印模式 | RAW端口信息、Windows添加教程 |
 | 远控模式 | 虚拟键盘、文本发送、修饰键、媒体控制 |
-| WiFi管理 | 扫描WiFi、查看已保存网络、手动添加/删除 |
+| WiFi管理 | 扫描周边热点并下拉选择连接、查看全部已保存网络、修改密码、删除单个/清空 |
 | 系统设置 | 重启设备 |
 
 
@@ -144,18 +144,23 @@ GET /api/status
 GET /api/mode?mode=printer   # 打印模式
 GET /api/mode?mode=remote    # 远控模式
 
-# 扫描WiFi
-GET /api/scan
-
-# 获取WiFi列表
+# 扫描周边 WiFi（同步阻塞，约 3~10 秒返回）
 GET /api/networks
 
-# 添加WiFi
+# 查看所有已保存的 WiFi（含密码与当前连接标记）
+GET /api/wifi/saved
+
+# 添加/更新 WiFi（SSID 已存在时更新密码）
 POST /api/wifi/add
 Content-Type: application/json
 {"ssid":"你的WiFi", "password":"密码"}
 
-# 清空WiFi
+# 删除单个已保存的 WiFi
+POST /api/wifi/remove
+Content-Type: application/json
+{"ssid":"你的WiFi"}
+
+# 清空全部已保存的 WiFi
 GET /api/wifi/clear
 
 # 重启设备
