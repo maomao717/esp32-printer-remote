@@ -1,5 +1,5 @@
 ﻿/**
- * ESP32-S3 双模式 USB 桥接器 v5.2.8 - 完整修正版
+ * ESP32-S3 双模式 USB 桥接器 v5.2.9 - 完整修正版
  * 
  * 模式1 - 打印模式：USB打印机 → 网络打印（RAW端口9100）
  * 模式2 - 远控模式：模拟键盘（USB有线 + 蓝牙无线）远程控制电脑
@@ -763,6 +763,12 @@ void bleGapDiagHandler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* par
                 param->update_conn_params.latency,
                 param->update_conn_params.timeout);
             break;
+        case ESP_GAP_BLE_REMOVE_BOND_DEV_COMPLETE_EVT:
+            Serial.println("[BLE] REMOVE_BOND_DEV_COMPLETE");
+            break;
+        case ESP_GAP_BLE_CLEAR_BOND_DEV_COMPLETE_EVT:
+            Serial.println("[BLE] CLEAR_BOND_DEV_COMPLETE");
+            break;
         default:
             break;
     }
@@ -803,7 +809,7 @@ void initRemoteMode() {
 void setupWebServer() {
     server.on("/", HTTP_GET, []() {
         String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1'>";
-        html += "<title>ESP32 双模式桥接器 v5.2.8</title><style>";
+        html += "<title>ESP32 双模式桥接器 v5.2.9</title><style>";
         html += "*{margin:0;padding:0;box-sizing:border-box;}";
         html += "body{font-family:'Segoe UI',Arial,sans-serif;background:linear-gradient(135deg,#1a1a2e,#16213e);min-height:100vh;color:#eee;}";
         html += ".container{max-width:1200px;margin:0 auto;padding:20px;}h1{text-align:center;margin-bottom:30px;color:#00d4ff;}";
@@ -867,7 +873,7 @@ void setupWebServer() {
         html += "function waitReboot(){let tip=document.getElementById('rebootTip');tip.style.display='block';tip.innerHTML='&#9203; 已保存，设备正在重启并尝试连接该网络，请不要关闭页面，恢复后将自动刷新……';let sec=0;let timer=setInterval(()=>{sec+=2;let ctrl=new AbortController();setTimeout(()=>ctrl.abort(),3000);fetch('/api/status',{cache:'no-store',signal:ctrl.signal}).then(r=>r.json()).then(d=>{clearInterval(timer);tip.innerHTML='&#9989; 设备已上线，IP：'+d.ip+'，正在刷新页面……';setTimeout(()=>location.reload(),1000);}).catch(()=>{if(sec>=70){clearInterval(timer);tip.innerHTML+='<br>&#9888;&#65039; 70 秒内未发现设备：若新网络与当前不同，请把手机/电脑切换到该网络后访问设备新 IP（也可在串口日志或路由器中查看）。';}});},2000);}";
         html += "setInterval(()=>{fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('mode_display').innerText=d.mode==='printer'?'🖨️ Printer':'🎮 Remote';document.getElementById('device_status').innerHTML=d.printer_ready?'🖨️ 打印机已连接':(d.mode==='remote'?(d.usb_hid_ready?'🔌 有线已连接 ':'')+(d.ble_connected?'🔵 蓝牙已连接':(d.usb_hid_ready?'':'⏳ 等待连接')):'❌ Not Ready');document.getElementById('ip_display').innerText=d.ip;document.getElementById('wifi_display').innerText=d.ssid;document.getElementById('heap_display').innerText=d.heap;});},3000);";
         html += "window.onload=()=>{connectWS();loadSavedWifi();scanWifi();};</script></head><body><div class='container'>";
-        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.2.8</h1>";
+        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.2.9</h1>";
         html += "<div class='mode-switch'><button class='mode-btn printer" + String(currentWorkMode == MODE_PRINTER ? " active" : "") + "' onclick='switchMode(\"printer\")'>🖨️ 打印模式</button>";
         html += "<button class='mode-btn remote" + String(currentWorkMode == MODE_REMOTE ? " active" : "") + "' onclick='switchMode(\"remote\")'>🎮 远控模式</button></div>";
         html += "<div class='card'><h3>📊 系统状态</h3><div class='status-grid'>";
@@ -1042,7 +1048,7 @@ void setupWebServer() {
 void setup() {
     Serial.begin(115200); 
     delay(1000);
-    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.2.8 ===\n");
+    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.2.9 ===\n");
     
     prefs.begin("usb_bridge", false); 
     loadWiFiConfigs();
@@ -1078,6 +1084,8 @@ void loop() {
         usbHidReady = usbWiredKeyboard.ready();
         // 蓝牙连接状态边沿日志：排查反复连接/断开
         static bool lastBleConnected = false;
+        static uint32_t lastDisconnectTime = 0;
+        static uint8_t rapidDisconnectCount = 0;
         bool bleConnected = bleReady && bleKeyboard.isConnected();
         if (bleConnected != lastBleConnected) {
             Serial.printf("[BLE] 连接状态变化: %s（空闲堆 %u）\n",
@@ -1095,6 +1103,20 @@ void loop() {
                     }
                 }
                 if (list) free(list);
+            }
+
+            // 断开风暴诊断（只打印，不自动清绑定——避免把正常配对也清掉）
+            uint32_t now = millis();
+            if (!bleConnected) {  // 断开事件
+                if (now - lastDisconnectTime < 1000) {
+                    rapidDisconnectCount++;
+                } else {
+                    rapidDisconnectCount = 1;
+                }
+                lastDisconnectTime = now;
+                if (rapidDisconnectCount >= 5) {
+                    Serial.println("[BLE] 警告：1 秒内断开超过 5 次，建议手动清绑定并重新配对");
+                }
             }
             lastBleConnected = bleConnected;
         }
