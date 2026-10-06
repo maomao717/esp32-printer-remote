@@ -1,5 +1,33 @@
 # 更新日志
 
+## v5.2.10（2026-10-06，调查存档版）
+
+### 蓝牙重启后无法重连问题：调查结论与代码回退
+
+**现象**：配对成功后键盘正常；设备**断电重启或切换模式重启后**，Windows 反复连接/断开（约每秒一次），键盘不可用，必须在电脑端删除设备后重新配对。
+
+**已确认的诊断事实**：
+- 设备端日志显示 Windows 能连上（GATTS CONNECT，对端为固定公开地址，非 RPA）
+- 断开原因码 `0x3D`（本地因 MIC 校验失败终止加密链路），全程无 `SEC_REQ`/`AUTH_CMPL`——Windows 持旧 LTK 直接加密，两端密钥校验不通过
+- NVS `bt_config.conf` 中 `bt_cfg_key0` 绑定 blob 完整持久化（含 PID/LENC/LTK），重启后 MAC 与 blob 内容不变，`esp_ble_get_bond_device_num()` = 1
+- 重新烧录固件（不擦 NVS）后可自动重连；仅**设备重启**触发故障
+
+**尝试过但未解决的修复**：
+1. 安全模式 `SC_MITM_BOND` → `SC_BOND` → `ESP_LE_AUTH_BOND`（含直接改库源码，NVS 中确认 AuthMode 已变为 1 Legacy）
+2. 设置 IO 能力 `ESP_IO_CAP_NONE` + 密钥分发掩码 `ENC_KEY|ID_KEY`
+3. 清空 `bt_config.conf` / 全 NVS、一次性清除旧绑定
+4. 改设备名（`ESP32 Remote v2/v3`）+ 固定 PnP 版本号，强制 Windows 重新枚举
+5. 重启电脑 + 设备管理器清理隐藏设备后重新配对
+6. 禁用有线 USB HID（排除 TinyUSB 与 Bluedroid 共存）
+7. 切换 NimBLE 协议栈（因库 API 与 NimBLE-Arduino 2.x 不兼容、GitHub 拉取失败未完成）
+
+**关键结论（基线对比实验）**：将 `main.cpp`/`platformio.ini` 回退到 **v5.2.5（加入有线 USB 功能）之前**的版本重新烧录，重启后蓝牙**仍然无法重连**。因此：
+- 排除"有线 USB HID 功能引入"这一假设
+- 问题在 v5.2.5 之前的基线即存在，疑似 Bluedroid（Arduino core 2.x / ESP-IDF 4.4）在 ESP32-S3 上重启后加密会话恢复的底层缺陷
+- 上游同类案例：T-vK/ESP32-BLE-Keyboard issues #168/#285/#304/#212，多数有效方案为换 NimBLE 协议栈
+
+**本版本处理**：`main.cpp`、`platformio.ini` 回退至 v5.2.5 之前的纯 BLE 基线作为调查存档；后续从 v5.2.7 继续，优先尝试 NimBLE 方案。
+
 ## v5.2.9（2026-10-04）
 
 ### 修复：调试过程中引入的蓝牙绑定不一致问题
