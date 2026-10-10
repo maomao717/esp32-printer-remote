@@ -23,6 +23,8 @@
 #include "freertos/semphr.h"
 #include <BleKeyboard.h>
 #include "BLEDevice.h"
+#include "LedTypes.h"
+#include <Adafruit_NeoPixel.h>
 // ====================== 宏定义补充 ======================
 #ifndef USB_B_DESCRIPTOR_TYPE_ENDPOINT
 #define USB_B_DESCRIPTOR_TYPE_ENDPOINT 0x05
@@ -103,6 +105,99 @@ static SemaphoreHandle_t usbMutex = NULL;
 static SemaphoreHandle_t hidMutex = NULL;
 #define USB_RECV_BUF_SIZE 8192
 static uint8_t recvBuf[USB_RECV_BUF_SIZE];
+
+// ====================== RGB LED 状态指示 ======================
+#define RGB_LED_PIN 48
+#define RGB_LED_COUNT 1
+Adafruit_NeoPixel pixel(RGB_LED_COUNT, RGB_LED_PIN, NEO_GRB + NEO_KHZ800);
+
+volatile LedState currentLedState = LED_STATE_OFF;
+bool ledEnabled = true;
+uint8_t ledBrightness = 64; // 默认亮度
+
+void setLedState(int s) { currentLedState = (LedState)s; }
+
+void updateLed() {
+    LedState effective = currentLedState;
+    uint32_t color = 0;
+    uint32_t altColor = 0;
+    bool blink = false;
+    uint32_t periodMs = 300;
+    
+    switch (effective) {
+        case LED_STATE_WIFI_CONNECTING:
+            color = pixel.Color(0, 255, 0);
+            altColor = pixel.Color(255, 0, 0);
+            blink = true; periodMs = 300;
+            break;
+        case LED_STATE_AP_CONFIG:
+            color = pixel.Color(0, 80, 255);
+            blink = true; periodMs = 400;
+            break;
+        case LED_STATE_WAITING_PRINTER:
+            color = pixel.Color(255, 0, 0);
+            blink = false;
+            break;
+        case LED_STATE_IDLE_READY:
+            color = pixel.Color(0, 255, 0);
+            blink = false;
+            break;
+        case LED_STATE_PRINTING:
+            color = pixel.Color(0, 255, 0);
+            blink = true; periodMs = 150;
+            break;
+        case LED_STATE_PRINTER_ERROR:
+            color = pixel.Color(255, 200, 0);
+            blink = true; periodMs = 350;
+            break;
+        case LED_STATE_OFF:
+        default:
+            color = 0; blink = false;
+            break;
+    }
+    
+    bool on = true;
+    if (blink) on = (millis() % (periodMs * 2)) < periodMs;
+    
+    uint32_t finalColor;
+    if (blink && altColor != 0) {
+        finalColor = on ? color : altColor;
+    } else {
+        finalColor = on ? color : 0;
+    }
+    
+    if (!ledEnabled) finalColor = 0;
+    
+    // 应用亮度
+    uint8_t r = (finalColor >> 16) & 0xFF;
+    uint8_t g = (finalColor >> 8) & 0xFF;
+    uint8_t b = finalColor & 0xFF;
+    r = (r * ledBrightness) / 255;
+    g = (g * ledBrightness) / 255;
+    b = (b * ledBrightness) / 255;
+    
+    pixel.setPixelColor(0, pixel.Color(r, g, b));
+    pixel.show();
+}
+
+void loadLedSettings() {
+    ledEnabled = prefs.getBool("led_enabled", true);
+    ledBrightness = prefs.getUChar("led_bright", 64);
+    if (ledBrightness == 0) ledBrightness = 1;
+    if (ledBrightness > 255) ledBrightness = 255;
+}
+
+void saveLedEnabled(bool enabled) {
+    ledEnabled = enabled;
+    prefs.putBool("led_enabled", enabled);
+}
+
+void saveLedBrightness(uint8_t brightness) {
+    ledBrightness = brightness;
+    if (ledBrightness == 0) ledBrightness = 1;
+    if (ledBrightness > 255) ledBrightness = 255;
+    prefs.putUChar("led_bright", ledBrightness);
+}
 
 // 有线 USB 键盘 HID 设备（不使用核心的 USBHIDKeyboard.h，避免其 KeyReport
 // 与 BleKeyboard.h 的 KeyReport 类型重名；直接用底层 USBHID 注册描述符）
@@ -278,6 +373,17 @@ bool sendToPrinter(const uint8_t* data, size_t len) {
     return success;
 }
 
+// ====================== PJL 打印机状态轮询 ======================
+#define ENABLE_PJL_STATUS 0  // 设为 1 启用 PJL 状态轮询（仅 HP PCL 打印机）
+#if ENABLE_PJL_STATUS
+#define PRINTER_STATUS_INTERVAL_MS 2000
+uint32_t lastPrinterStatusCheckMs = 0;
+bool printerHasIssue = false;
+bool printerIsBusyPrinting = false;
+String lastPrinterStatusRaw = "";
+long lastLoggedPjlCode = -999;
+#endif
+
 // ====================== 初始化打印机 ======================
 bool initPrinterDevice(uint8_t devAddr) {
     if (usb_host_device_open(clientHandle, devAddr, &deviceHandle) != ESP_OK) return false;
@@ -332,6 +438,77 @@ bool initPrinterDevice(uint8_t devAddr) {
     
     return true;
 }
+
+// ====================== PJL 状态查询 ======================
+#if ENABLE_PJL_STATUS
+bool queryPrinterStatus(String &statusOut) {
+    if (!printerReady) return false;
+    
+    // 发送 PJL 查询命令
+    const char pjlQuery[] = "\x1b%-12345X@PJL INFO STATUS\r\n\x1b%-12345X";
+    if (!sendToPrinter((const uint8_t*)pjlQuery, strlen(pjlQuery))) {
+        Serial.println("[PJL] 发送状态查询失败");
+        return false;
+    }
+    
+    // 读取响应（需要 bulk IN 端点支持）
+    // 注意：当前实现仅支持单向打印，无 bulk IN 端点读取
+    // 如需完整 PJL 支持，需添加 bulk IN 端点检测和读取逻辑
+    return false;
+}
+
+long extractPjlStatusCode(const String &status) {
+    int idx = status.indexOf("CODE=");
+    if (idx < 0) return -1;
+    idx += strlen("CODE=");
+    int end = idx;
+    while (end < (int)status.length() && isDigit(status[end])) end++;
+    if (end == idx) return -1;
+    return status.substring(idx, end).toInt();
+}
+
+bool statusTextIndicatesBusy(const String &status) {
+    String s = status;
+    s.toUpperCase();
+    return s.indexOf("PRINTING") >= 0;
+}
+
+void checkPrinterStatusPeriodic() {
+    if (!printerReady) return;
+    if (millis() - lastPrinterStatusCheckMs < PRINTER_STATUS_INTERVAL_MS) return;
+    lastPrinterStatusCheckMs = millis();
+    
+    String status;
+    if (!queryPrinterStatus(status)) {
+        if (lastLoggedPjlCode != -2) {
+            Serial.println("[PJL] 无响应 — 状态未知");
+            lastLoggedPjlCode = -2;
+        }
+        if (!printerHasIssue) {
+            printerHasIssue = true;
+            setLedState(LED_STATE_PRINTER_ERROR);
+        }
+        return;
+    }
+    
+    lastPrinterStatusRaw = status;
+    long code = extractPjlStatusCode(status);
+    bool issue = (code != 0);
+    bool busy = statusTextIndicatesBusy(status);
+    
+    if (code != lastLoggedPjlCode) {
+        Serial.printf("[PJL] CODE=%ld -> %s%s\n", code, issue ? "有问题" : "正常", busy ? " (打印中)" : "");
+        lastLoggedPjlCode = code;
+    }
+    
+    printerIsBusyPrinting = busy;
+    
+    if (issue != printerHasIssue) {
+        printerHasIssue = issue;
+        setLedState(issue ? LED_STATE_PRINTER_ERROR : LED_STATE_IDLE_READY);
+    }
+}
+#endif
 
 // ====================== USB 事件回调 ======================
 void usbEventCallback(const usb_host_client_event_msg_t* msg, void* arg) {
@@ -848,6 +1025,10 @@ void setupWebServer() {
         html += "function sendCombined(k){sendCmd({type:'combined',key:k});}function sendMedia(k){sendCmd({type:'media',media:k});}";
         html += "function switchMode(m){if(!confirm('切换模式需要重启设备，确定？'))return;fetch('/api/mode?mode='+m).catch(()=>{});let tip=document.getElementById('rebootTip');if(tip){tip.style.display='block';tip.innerHTML='&#9203; 正在切换到新模式，设备重启中，请不要关闭页面，恢复后将自动刷新……';}let sec=0;let timer=setInterval(()=>{sec+=2;let ctrl=new AbortController();setTimeout(()=>ctrl.abort(),3000);fetch('/api/status',{cache:'no-store',signal:ctrl.signal}).then(r=>r.json()).then(d=>{if(d.mode===m){clearInterval(timer);if(tip){tip.innerHTML='&#9989; 设备已上线，正在刷新页面……';}setTimeout(()=>location.reload(),1000);}}).catch(()=>{if(sec>=60){clearInterval(timer);if(tip){tip.innerHTML+='<br>&#9888;&#65039; 60 秒内未发现设备，请手动刷新页面。';}}});},2000);}";
         html += "function reboot(){if(confirm('Reboot?'))fetch('/api/reboot');}";
+        // RGB LED 控制
+        html += "function loadLedStatus(){fetch('/api/led').then(r=>r.json()).then(d=>{document.getElementById('ledToggle').checked=d.enabled;document.getElementById('ledBright').value=d.brightness;document.getElementById('ledBrightVal').textContent=d.brightness;let st=['关闭','WiFi连接中','AP配置','等待打印机','就绪','打印中','重置中','打印机错误'][d.state]||'未知';document.getElementById('ledState').textContent=st;});}";
+        html += "function toggleLed(on){fetch('/api/led/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:on})});}";
+        html += "function setLedBright(val){document.getElementById('ledBrightVal').textContent=val;fetch('/api/led/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({brightness:parseInt(val)})});}";
         // ---- WiFi 管理 ----
         html += "let savedWifi=[];let scannedWifi=[];";
         html += "function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}";
@@ -868,8 +1049,8 @@ void setupWebServer() {
         // 重启后轮询等待设备重新上线
         html += "function waitReboot(){let tip=document.getElementById('rebootTip');tip.style.display='block';tip.innerHTML='&#9203; 已保存，设备正在重启并尝试连接该网络，请不要关闭页面，恢复后将自动刷新……';let sec=0;let timer=setInterval(()=>{sec+=2;let ctrl=new AbortController();setTimeout(()=>ctrl.abort(),3000);fetch('/api/status',{cache:'no-store',signal:ctrl.signal}).then(r=>r.json()).then(d=>{clearInterval(timer);tip.innerHTML='&#9989; 设备已上线，IP：'+d.ip+'，正在刷新页面……';setTimeout(()=>location.reload(),1000);}).catch(()=>{if(sec>=70){clearInterval(timer);tip.innerHTML+='<br>&#9888;&#65039; 70 秒内未发现设备：若新网络与当前不同，请把手机/电脑切换到该网络后访问设备新 IP（也可在串口日志或路由器中查看）。';}});},2000);}";
         html += "setInterval(()=>{fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('mode_display').innerText=d.mode==='printer'?'🖨️ Printer':'🎮 Remote';document.getElementById('device_status').innerHTML=d.printer_ready?'🖨️ 打印机已连接':(d.mode==='remote'?(d.usb_hid_ready?'🔌 有线已连接':'⏳ 等待 USB 枚举'):'❌ Not Ready');document.getElementById('ip_display').innerText=d.ip;document.getElementById('wifi_display').innerText=d.ssid;document.getElementById('heap_display').innerText=d.heap;});},3000);";
-        html += "window.onload=()=>{connectWS();loadSavedWifi();scanWifi();};</script></head><body><div class='container'>";
-        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.2.11</h1>";
+        html += "window.onload=()=>{connectWS();loadSavedWifi();scanWifi();loadLedStatus();};</script></head><body><div class='container'>";
+        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.3.0</h1>";
         html += "<div class='mode-switch'><button class='mode-btn printer" + String(currentWorkMode == MODE_PRINTER ? " active" : "") + "' onclick='switchMode(\"printer\")'>🖨️ 打印模式</button>";
         html += "<button class='mode-btn remote" + String(currentWorkMode == MODE_REMOTE ? " active" : "") + "' onclick='switchMode(\"remote\")'>🎮 远控模式</button></div>";
         html += "<div class='card'><h3>📊 系统状态</h3><div class='status-grid'>";
@@ -902,6 +1083,17 @@ void setupWebServer() {
         html += "<input type='password' id='scanPwd' placeholder='密码（开放网络留空）' autocomplete='off'>";
         html += "<button class='primary' onclick='connectPicked()'>💾 保存并连接</button></div>";
         html += "<div id='rebootTip' class='reboot-tip'></div></div>";
+        html += "<div class='card'><h3>💡 RGB 指示灯</h3>";
+        html += "<div style='display:flex;align-items:center;gap:15px;flex-wrap:wrap;'>";
+        html += "<label style='display:flex;align-items:center;gap:8px;cursor:pointer;'>";
+        html += "<input type='checkbox' id='ledToggle' onchange='toggleLed(this.checked)' style='width:18px;height:18px;accent-color:#3b82f6'>";
+        html += "<span>启用指示灯</span></label>";
+        html += "<div style='display:flex;align-items:center;gap:10px;flex:1;min-width:200px;'>";
+        html += "<span style='white-space:nowrap;'>亮度:</span>";
+        html += "<input type='range' id='ledBright' min='1' max='255' value='" + String(ledBrightness) + "' oninput='setLedBright(this.value)' style='flex:1;accent-color:#3b82f6'>";
+        html += "<span id='ledBrightVal' style='min-width:40px;text-align:right;'>" + String(ledBrightness) + "</span>";
+        html += "</div></div>";
+        html += "<div style='margin-top:10px;font-size:12px;color:#888;'>状态: <span id='ledState'>-</span></div></div>";
         html += "<div class='card'><button class='danger' onclick='reboot()'>🔄 重启设备</button></div></div></body></html>";
         server.send(200, "text/html", html);
     });
@@ -1018,6 +1210,34 @@ void setupWebServer() {
         ESP.restart();
     });
 
+    // RGB LED 控制接口
+    server.on("/api/led", HTTP_GET, []() {
+        StaticJsonDocument<128> doc;
+        doc["enabled"] = ledEnabled;
+        doc["brightness"] = ledBrightness;
+        doc["state"] = (int)currentLedState;
+        String response;
+        serializeJson(doc, response);
+        server.send(200, "application/json", response);
+    });
+
+    server.on("/api/led/set", HTTP_POST, []() {
+        if (server.hasArg("plain")) {
+            StaticJsonDocument<128> doc;
+            if (!deserializeJson(doc, server.arg("plain"))) {
+                if (doc.containsKey("enabled")) {
+                    saveLedEnabled(doc["enabled"].as<bool>());
+                }
+                if (doc.containsKey("brightness")) {
+                    saveLedBrightness(doc["brightness"].as<uint8_t>());
+                }
+                server.send(200, "application/json", "{\"status\":\"ok\"}");
+                return;
+            }
+        }
+        server.send(400, "application/json", "{\"status\":\"error\"}");
+    });
+
     server.begin();
     Serial.println("[Web] Web server started");
 }
@@ -1026,7 +1246,12 @@ void setupWebServer() {
 void setup() {
     Serial.begin(115200); 
     delay(1000);
-    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.2.11 ===\n");
+    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.3.0 ===\n");
+    
+    // RGB LED 初始化
+    pixel.begin();
+    pixel.show(); // 默认关闭
+    loadLedSettings();
     
     prefs.begin("usb_bridge", false); 
     loadWiFiConfigs();
@@ -1038,6 +1263,7 @@ void setup() {
         initRemoteMode();
     } else {
         initUsbHost();
+        setLedState(LED_STATE_WAITING_PRINTER); // 打印模式：等待打印机
     }
     
     connectToBestWiFi();
@@ -1050,6 +1276,16 @@ void setup() {
 }
 
 void loop() {
+    // RGB LED 更新
+    updateLed();
+    
+    // PJL 状态轮询
+#if ENABLE_PJL_STATUS
+    if (currentWorkMode == MODE_PRINTER) {
+        checkPrinterStatusPeriodic();
+    }
+#endif
+    
     if (currentNetMode == MODE_AP) {
         dnsServer.processNextRequest();
     }
@@ -1060,11 +1296,20 @@ void loop() {
     // 远控模式：动态检测有线 USB HID 是否已被主机枚举
     if (currentWorkMode == MODE_REMOTE) {
         usbHidReady = usbWiredKeyboard.ready();
+        // 远控模式 LED：绿色常亮表示就绪
+        if (currentLedState != LED_STATE_IDLE_READY) {
+            setLedState(LED_STATE_IDLE_READY);
+        }
     }
 
     if (currentWorkMode == MODE_PRINTER && printerReady) {
+        // 打印机已连接且空闲：红灯 → 绿灯
+        if (currentLedState == LED_STATE_WAITING_PRINTER) {
+            setLedState(LED_STATE_IDLE_READY);
+        }
         WiFiClient client = printServer.available();
         if (client && client.connected()) {
+            setLedState(LED_STATE_PRINTING);
             while (client.connected()) {
                 int len = client.available();
                 if (len > 0) {
@@ -1074,10 +1319,14 @@ void loop() {
                         break;
                     }
                 }
+                updateLed(); // 打印时保持 LED 更新
                 delay(1);
             }
             client.stop();
+            setLedState(printerReady ? LED_STATE_IDLE_READY : LED_STATE_WAITING_PRINTER);
         }
+    } else if (currentWorkMode == MODE_PRINTER && !printerReady) {
+        setLedState(LED_STATE_WAITING_PRINTER);
     }
     
     delay(10);
