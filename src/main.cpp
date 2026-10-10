@@ -97,11 +97,11 @@ static uint16_t                 bulkOutEpMps  = 64;
 static uint8_t                  printerInterfaceNum = 0;
 
 #define TRANSFER_MAX_SIZE 1024
-#define TRANSFER_POOL_SIZE 6
+#define TRANSFER_POOL_SIZE 8
 static QueueHandle_t transferQueue = NULL;
 static SemaphoreHandle_t usbMutex = NULL;
 static SemaphoreHandle_t hidMutex = NULL;
-#define USB_RECV_BUF_SIZE 4096
+#define USB_RECV_BUF_SIZE 8192
 static uint8_t recvBuf[USB_RECV_BUF_SIZE];
 
 // 有线 USB 键盘 HID 设备（不使用核心的 USBHIDKeyboard.h，避免其 KeyReport
@@ -236,7 +236,7 @@ bool sendToPrinter(const uint8_t* data, size_t len) {
     bool success = true;
     
     while (sent < len) {
-        size_t chunk = min((size_t)bulkOutEpMps, len - sent);
+        size_t chunk = min((size_t)TRANSFER_MAX_SIZE, len - sent);
         usb_transfer_t* transfer = NULL;
         
         if (xQueueReceive(transferQueue, &transfer, pdMS_TO_TICKS(500)) != pdTRUE) { 
@@ -256,8 +256,11 @@ bool sendToPrinter(const uint8_t* data, size_t len) {
             break; 
         }
         
-        sent += chunk; 
-        vTaskDelay(pdMS_TO_TICKS(5));
+        sent += chunk;
+        // 仅当队列可能满时短暂让出 CPU，避免死等
+        if (uxQueueMessagesWaiting(transferQueue) == 0) {
+            vTaskDelay(pdMS_TO_TICKS(1));
+        }
     }
     
     if (success && len > 0 && (len % bulkOutEpMps) == 0) {
@@ -360,9 +363,11 @@ void usbEventCallback(const usb_host_client_event_msg_t* msg, void* arg) {
 // ====================== USB Host 任务 ======================
 void usbHostTask(void* arg) {
     while (1) {
+        // usb_host_lib_handle_events 处理设备枚举（NEW_DEV / DEV_GONE）
+        usb_host_lib_handle_events(pdMS_TO_TICKS(50), NULL);
         if (clientHandle) {
-            // 处理 USB 事件，使用超时避免永久阻塞
-            usb_host_client_handle_events(clientHandle, pdMS_TO_TICKS(100));
+            // 处理客户端事件（传输完成等）
+            usb_host_client_handle_events(clientHandle, pdMS_TO_TICKS(50));
         }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
@@ -392,6 +397,8 @@ void initUsbHost() {
         if (usb_host_transfer_alloc(TRANSFER_MAX_SIZE, 0, &transfer) == ESP_OK) { 
             transfer->callback = printerTransferCallback; 
             xQueueSend(transferQueue, &transfer, portMAX_DELAY); 
+        } else {
+            Serial.printf("[USB] Transfer alloc failed: %d/%d\n", i, TRANSFER_POOL_SIZE);
         }
     }
     

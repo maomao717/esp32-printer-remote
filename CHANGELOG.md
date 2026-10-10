@@ -1,5 +1,18 @@
 # 更新日志
 
+## v5.2.13（2026-10-10）
+
+### 优化：打印模式传输效率 + 修复 USB Host 设备枚举
+
+**改动**：
+- `TRANSFER_MAX_SIZE` 保持 1024 字节（4096 会导致 `usb_host_transfer_alloc` 失败，DMA 内存不足）
+- `TRANSFER_POOL_SIZE` 6 → 8（更多并行传输槽位）
+- `USB_RECV_BUF_SIZE` 4096 → 8192（减少网络读取次数）
+- `sendToPrinter` 传输块从 `bulkOutEpMps`(64) 提升到 `TRANSFER_MAX_SIZE`(1024)，去掉固定 `delay(5)`，改为队列空时 `delay(1)`
+- **修复**：`usbHostTask` 恢复 `usb_host_lib_handle_events` 调用（设备枚举 NEW_DEV/DEV_GONE 由它触发，之前缺失导致打印机插入无检测）
+
+**注意**：ESP32-S3 开发板 OTG 口无供电能力，接打印机时需使用带供电的 Type-C 转 USB 线。
+
 ## v5.2.12（2026-10-10）
 
 ### 修复：模式切换后网页自动刷新
