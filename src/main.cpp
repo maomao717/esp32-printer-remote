@@ -1,4 +1,4 @@
-﻿/**
+/**
  * ESP32-S3 双模式 USB 桥接器 v5.2.11 - 远控仅保留有线 USB HID
  *
  * 模式1 - 打印模式：USB打印机 → 网络打印（RAW端口9100）
@@ -839,7 +839,7 @@ void setupWebServer() {
         html += "function sendText(){let t=document.getElementById('textInput').value;if(t){sendCmd({type:'text',text:t});document.getElementById('textInput').value='';}}";
         html += "function toggleModifier(m){let b=document.getElementById('mod_'+m);let a=b.classList.toggle('active');sendCmd({type:'modifier',modifier:m,pressed:a});}";
         html += "function sendCombined(k){sendCmd({type:'combined',key:k});}function sendMedia(k){sendCmd({type:'media',media:k});}";
-        html += "function switchMode(m){if(confirm('切换模式需要重启设备，确定？'))fetch('/api/mode?mode='+m).then(()=>{alert('设备正在重启，约 3 秒后自动刷新');setTimeout(()=>location.reload(),3000);});}";
+        html += "function switchMode(m){if(!confirm('切换模式需要重启设备，确定？'))return;fetch('/api/mode?mode='+m).catch(()=>{});let tip=document.getElementById('rebootTip');if(tip){tip.style.display='block';tip.innerHTML='&#9203; 正在切换到新模式，设备重启中，请不要关闭页面，恢复后将自动刷新……';}let sec=0;let timer=setInterval(()=>{sec+=2;let ctrl=new AbortController();setTimeout(()=>ctrl.abort(),3000);fetch('/api/status',{cache:'no-store',signal:ctrl.signal}).then(r=>r.json()).then(d=>{if(d.mode===m){clearInterval(timer);if(tip){tip.innerHTML='&#9989; 设备已上线，正在刷新页面……';}setTimeout(()=>location.reload(),1000);}}).catch(()=>{if(sec>=60){clearInterval(timer);if(tip){tip.innerHTML+='<br>&#9888;&#65039; 60 秒内未发现设备，请手动刷新页面。';}}});},2000);}";
         html += "function reboot(){if(confirm('Reboot?'))fetch('/api/reboot');}";
         // ---- WiFi 管理 ----
         html += "let savedWifi=[];let scannedWifi=[];";
