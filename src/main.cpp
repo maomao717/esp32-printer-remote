@@ -1,5 +1,5 @@
 /**
- * ESP32-S3 双模式 USB 桥接器 v5.4.1 - 打印模式：USB打印机→网络打印+打印机信息；远控：有线 USB HID + 蓝牙 BLE HID
+ * ESP32-S3 双模式 USB 桥接器 v5.4.2 - 打印模式：USB打印机→网络打印+打印机信息；远控：有线 USB HID + 蓝牙 BLE HID
  *
  * 模式1 - 打印模式：USB打印机 → 网络打印（RAW端口9100）
  * 模式2 - 远控模式：模拟 USB 有线键盘 + BLE 蓝牙键盘远程控制电脑
@@ -97,6 +97,13 @@ static usb_host_client_handle_t clientHandle = NULL;
 static usb_device_handle_t      deviceHandle = NULL;
 static uint8_t                  bulkOutEpAddr = 0;
 static uint16_t                 bulkOutEpMps  = 64;
+static uint8_t                  bulkInEpAddr  = 0;   // 打印机状态/数据回读端点（双向通信）
+static usb_transfer_t*          bulkInTransfer = NULL;
+// bulk IN 回传缓冲：USB 任务写入，loop 任务读取并转发给 TCP client
+static uint8_t                  bulkInBuf[128];
+static volatile size_t          bulkInBufLen = 0;
+static SemaphoreHandle_t        bulkInMutex = NULL;
+static WiFiClient*              currentPrintClient = NULL;  // 当前打印 TCP 连接
 static uint8_t                  printerInterfaceNum = 0;
 static String                   printerManufacturer = "";
 static String                   printerProduct = "";
@@ -318,7 +325,27 @@ bool removeWiFiNetwork(const String& ssid) {
 // ====================== USB 传输回调 ======================
 void printerTransferCallback(usb_transfer_t* transfer) {
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-    if (transfer->status == USB_TRANSFER_STATUS_STALL) {
+    // bulk IN 读取：打印机状态/数据回传。收到后存入缓冲，由 loop 转发给 TCP client
+    if (transfer == bulkInTransfer) {
+        if (transfer->status == USB_TRANSFER_STATUS_COMPLETED && transfer->actual_num_bytes > 0) {
+            if (bulkInMutex && xSemaphoreTakeFromISR(bulkInMutex, &xHigherPriorityTaskWoken) == pdTRUE) {
+                size_t n = transfer->actual_num_bytes;
+                if (n > sizeof(bulkInBuf)) n = sizeof(bulkInBuf);
+                memcpy(bulkInBuf, transfer->data_buffer, n);
+                bulkInBufLen = n;
+                xSemaphoreGiveFromISR(bulkInMutex, &xHigherPriorityTaskWoken);
+            }
+        }
+        if (bulkInEpAddr && deviceHandle) {
+            transfer->num_bytes = bulkOutEpMps;
+            usb_host_transfer_submit(transfer);
+        }
+        return;
+    }
+    // bulk OUT 传输完成
+    if (transfer->status == USB_TRANSFER_STATUS_STALL || 
+        transfer->status == USB_TRANSFER_STATUS_ERROR ||
+        transfer->status == USB_TRANSFER_STATUS_TIMED_OUT) {
         if (clientHandle && bulkOutEpAddr) {
             usb_host_endpoint_halt(deviceHandle, bulkOutEpAddr);
             usb_host_endpoint_flush(deviceHandle, bulkOutEpAddr);
@@ -329,6 +356,10 @@ void printerTransferCallback(usb_transfer_t* transfer) {
 }
 
 // ====================== 发送打印数据 ======================
+// 注意：ZLP（零长度包）必须只在整个打印任务结束时发送，
+// 绝不能在每次 sendToPrinter 调用末尾发——否则当某次读取长度
+// 正好是 MPS 整数倍时（如 8192%64==0），错误的 ZLP 会让打印机
+// 误以为数据结束，导致页面截断/错位。
 bool sendToPrinter(const uint8_t* data, size_t len) {
     if (!printerReady || deviceHandle == NULL || bulkOutEpAddr == 0) return false;
     if (xSemaphoreTake(usbMutex, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
@@ -340,7 +371,7 @@ bool sendToPrinter(const uint8_t* data, size_t len) {
         size_t chunk = min((size_t)TRANSFER_MAX_SIZE, len - sent);
         usb_transfer_t* transfer = NULL;
         
-        if (xQueueReceive(transferQueue, &transfer, pdMS_TO_TICKS(500)) != pdTRUE) { 
+        if (xQueueReceive(transferQueue, &transfer, portMAX_DELAY) != pdTRUE) { 
             success = false; 
             break; 
         }
@@ -364,19 +395,29 @@ bool sendToPrinter(const uint8_t* data, size_t len) {
         }
     }
     
-    if (success && len > 0 && (len % bulkOutEpMps) == 0) {
-        usb_transfer_t* zlpTransfer = NULL;
-        if (xQueueReceive(transferQueue, &zlpTransfer, pdMS_TO_TICKS(500)) == pdTRUE) {
-            zlpTransfer->num_bytes = 0; 
-            zlpTransfer->device_handle = deviceHandle;
-            zlpTransfer->bEndpointAddress = bulkOutEpAddr; 
-            zlpTransfer->callback = printerTransferCallback;
-            usb_host_transfer_submit(zlpTransfer);
-        }
-    }
-    
     xSemaphoreGive(usbMutex); 
     return success;
+}
+
+// 发送 ZLP（零长度包）：仅在整个打印任务结束且总字节数为 MPS 整数倍时调用
+bool sendPrinterZLP() {
+    if (!printerReady || deviceHandle == NULL || bulkOutEpAddr == 0) return false;
+    if (xSemaphoreTake(usbMutex, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
+    
+    usb_transfer_t* zlpTransfer = NULL;
+    bool ok = false;
+    if (xQueueReceive(transferQueue, &zlpTransfer, pdMS_TO_TICKS(500)) == pdTRUE) {
+        zlpTransfer->num_bytes = 0; 
+        zlpTransfer->device_handle = deviceHandle;
+        zlpTransfer->bEndpointAddress = bulkOutEpAddr; 
+        zlpTransfer->callback = printerTransferCallback;
+        ok = (usb_host_transfer_submit(zlpTransfer) == ESP_OK);
+        if (!ok) {
+            xQueueSend(transferQueue, &zlpTransfer, portMAX_DELAY);
+        }
+    }
+    xSemaphoreGive(usbMutex);
+    return ok;
 }
 
 // ====================== PJL 打印机状态轮询 ======================
@@ -586,11 +627,13 @@ bool initPrinterDevice(uint8_t devAddr) {
         }
         else if (type == USB_B_DESCRIPTOR_TYPE_ENDPOINT && printerFound) {
             usb_ep_desc_t* ep = (usb_ep_desc_t*)desc;
-            if ((ep->bmAttributes & 0x03) == USB_TRANSFER_TYPE_BULK && 
-                (ep->bEndpointAddress & 0x80) == 0) {
-                bulkOutEpAddr = ep->bEndpointAddress;
-                bulkOutEpMps = ep->wMaxPacketSize;
-                break;
+            if ((ep->bmAttributes & 0x03) == USB_TRANSFER_TYPE_BULK) {
+                if ((ep->bEndpointAddress & 0x80) == 0) {
+                    bulkOutEpAddr = ep->bEndpointAddress;
+                    bulkOutEpMps = ep->wMaxPacketSize;
+                } else {
+                    bulkInEpAddr = ep->bEndpointAddress;
+                }
             }
         }
         parsed += len;
@@ -682,6 +725,24 @@ void checkPrinterStatusPeriodic() {
 }
 #endif
 
+// 启动 bulk IN 持续读取（打印机状态回传通道）
+void startBulkInRead() {
+    if (!bulkInEpAddr || !deviceHandle) return;
+    if (bulkInTransfer == NULL) {
+        if (usb_host_transfer_alloc(bulkOutEpMps, 0, &bulkInTransfer) != ESP_OK) {
+            Serial.println("[USB] bulk IN transfer alloc failed");
+            return;
+        }
+    }
+    bulkInTransfer->num_bytes = bulkOutEpMps;
+    bulkInTransfer->device_handle = deviceHandle;
+    bulkInTransfer->bEndpointAddress = bulkInEpAddr;
+    bulkInTransfer->callback = printerTransferCallback;
+    if (usb_host_transfer_submit(bulkInTransfer) == ESP_OK) {
+        Serial.printf("[USB] bulk IN read started (ep=0x%02x)\n", bulkInEpAddr);
+    }
+}
+
 // ====================== USB 事件回调 ======================
 void usbEventCallback(const usb_host_client_event_msg_t* msg, void* arg) {
     switch (msg->event) {
@@ -690,6 +751,7 @@ void usbEventCallback(const usb_host_client_event_msg_t* msg, void* arg) {
                 if (initPrinterDevice(msg->new_dev.address)) {
                     deviceConnected = true;
                     printerReady = true;
+                    startBulkInRead();
                     if (printerInfoTaskHandle) xTaskNotifyGive(printerInfoTaskHandle);
                     Serial.println("[USB] Printer connected");
                 }
@@ -697,6 +759,10 @@ void usbEventCallback(const usb_host_client_event_msg_t* msg, void* arg) {
             break;
 
         case USB_HOST_CLIENT_EVENT_DEV_GONE:
+            if (bulkInTransfer) {
+                usb_host_transfer_free(bulkInTransfer);
+                bulkInTransfer = NULL;
+            }
             if (deviceHandle) {
                 usb_host_interface_release(clientHandle, deviceHandle, printerInterfaceNum);
                 usb_host_device_close(clientHandle, deviceHandle);
@@ -705,6 +771,7 @@ void usbEventCallback(const usb_host_client_event_msg_t* msg, void* arg) {
             deviceConnected = false;
             printerReady = false;
             bulkOutEpAddr = 0;
+            bulkInEpAddr = 0;
             printerManufacturer = "";
             printerProduct = "";
             printerSerial = "";
@@ -762,6 +829,7 @@ void initUsbHost() {
     xTaskCreatePinnedToCore(printerInfoTask, "usb_info", 6144, NULL, 2, &printerInfoTaskHandle, 0);
 
     usbMutex = xSemaphoreCreateMutex();
+    bulkInMutex = xSemaphoreCreateMutex();
     xTaskCreatePinnedToCore(usbHostTask, "usb_events", 8192, NULL, 3, NULL, 0);
     
     // 注意：打印模式绝不能调用 USB.begin()，否则会初始化 TinyUSB Device，
@@ -1199,7 +1267,7 @@ void initRemoteMode() {
 void setupWebServer() {
     server.on("/", HTTP_GET, []() {
         String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1'>";
-        html += "<title>ESP32 双模式桥接器 v5.4.1</title><style>";
+        html += "<title>ESP32 双模式桥接器 v5.4.2</title><style>";
         html += "*{margin:0;padding:0;box-sizing:border-box;}";
         html += "body{font-family:'Segoe UI',Arial,sans-serif;background:linear-gradient(135deg,#1a1a2e,#16213e);min-height:100vh;color:#eee;}";
         html += ".container{max-width:1200px;margin:0 auto;padding:20px;}h1{text-align:center;margin-bottom:30px;color:#00d4ff;}";
@@ -1269,7 +1337,7 @@ void setupWebServer() {
         html += "function waitReboot(){let tip=document.getElementById('rebootTip');tip.style.display='block';tip.innerHTML='&#9203; 已保存，设备正在重启并尝试连接该网络，请不要关闭页面，恢复后将自动刷新……';let sec=0;let timer=setInterval(()=>{sec+=2;let ctrl=new AbortController();setTimeout(()=>ctrl.abort(),3000);fetch('/api/status',{cache:'no-store',signal:ctrl.signal}).then(r=>r.json()).then(d=>{clearInterval(timer);tip.innerHTML='&#9989; 设备已上线，IP：'+d.ip+'，正在刷新页面……';setTimeout(()=>location.reload(),1000);}).catch(()=>{if(sec>=70){clearInterval(timer);tip.innerHTML+='<br>&#9888;&#65039; 70 秒内未发现设备：若新网络与当前不同，请把手机/电脑切换到该网络后访问设备新 IP（也可在串口日志或路由器中查看）。';}});},2000);}";
         html += "setInterval(()=>{fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('mode_display').innerText=d.mode==='printer'?'🖨️ Printer':'🎮 Remote';document.getElementById('device_status').innerHTML=d.printer_ready?'🖨️ 打印机已连接':(d.mode==='remote'?(d.usb_hid_ready?'🔌 有线已连接':(d.ble_connected?'🔵 蓝牙已连接':'⏳ 等待连接')):'❌ Not Ready');document.getElementById('ip_display').innerText=d.ip;document.getElementById('wifi_display').innerText=d.ssid;document.getElementById('heap_display').innerText=d.heap;let ps=document.getElementById('pinfo_status');if(ps){ps.innerHTML=d.printer_ready?\"<span class='online'>&#9679; 就绪</span>\":\"<span class='offline'>&#9679; 未连接</span>\";document.getElementById('pinfo_mfr').innerText=d.printer_ready&&d.manufacturer?d.manufacturer:'—';document.getElementById('pinfo_model').innerText=d.printer_ready&&d.model?d.model:'—';document.getElementById('pinfo_sn').innerText=d.printer_ready&&d.serial?d.serial:'—';let pd=document.getElementById('pinfo_diag');if(pd)pd.textContent=d.info_diag?('诊断: '+d.info_diag):'';}});},3000);";
         html += "window.onload=()=>{connectWS();loadSavedWifi();scanWifi();loadLedStatus();};</script></head><body><div class='container'>";
-        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.4.1</h1>";
+        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.4.2</h1>";
         html += "<div class='mode-switch'><button class='mode-btn printer" + String(currentWorkMode == MODE_PRINTER ? " active" : "") + "' onclick='switchMode(\"printer\")'>🖨️ 打印模式</button>";
         html += "<button class='mode-btn remote" + String(currentWorkMode == MODE_REMOTE ? " active" : "") + "' onclick='switchMode(\"remote\")'>🎮 远控模式</button></div>";
         html += "<div class='card'><h3>📊 系统状态</h3><div class='status-grid'>";
@@ -1520,7 +1588,7 @@ void setupWebServer() {
 void setup() {
     Serial.begin(115200); 
     delay(1000);
-    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.4.1 ===\n");
+    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.4.2 ===\n");
     
     // RGB LED 初始化
     pixel.begin();
@@ -1595,19 +1663,35 @@ void loop() {
         WiFiClient client = printServer.available();
         if (client && client.connected()) {
             setLedState(LED_STATE_PRINTING);
+            currentPrintClient = &client;
+            size_t totalBytesSent = 0;
             while (client.connected()) {
+                // 转发打印机 bulk IN 回传给 Windows（状态/响应）
+                if (bulkInBufLen > 0) {
+                    if (bulkInMutex && xSemaphoreTake(bulkInMutex, 0) == pdTRUE) {
+                        client.write(bulkInBuf, bulkInBufLen);
+                        bulkInBufLen = 0;
+                        xSemaphoreGive(bulkInMutex);
+                    }
+                }
                 int len = client.available();
                 if (len > 0) {
                     len = min(len, USB_RECV_BUF_SIZE);
                     int bytesRead = client.read(recvBuf, len);
-                    if (bytesRead > 0 && !sendToPrinter(recvBuf, bytesRead)) {
-                        break;
+                    if (bytesRead > 0) {
+                        if (!sendToPrinter(recvBuf, bytesRead)) break;
+                        totalBytesSent += bytesRead;
                     }
                 }
                 updateLed(); // 打印时保持 LED 更新
                 delay(1);
             }
+            currentPrintClient = NULL;
             client.stop();
+            // 整个打印任务结束：若总字节数为 MPS 整数倍，发 ZLP 标识传输结束
+            if (totalBytesSent > 0 && (totalBytesSent % bulkOutEpMps) == 0) {
+                sendPrinterZLP();
+            }
             setLedState(printerReady ? LED_STATE_IDLE_READY : LED_STATE_WAITING_PRINTER);
         }
     } else if (currentWorkMode == MODE_PRINTER && !printerReady) {

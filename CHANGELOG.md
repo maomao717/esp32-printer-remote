@@ -1,5 +1,24 @@
 # 更新日志
 
+## v5.4.2（2026-10-11）
+
+### 修复：打印模式数据丢失导致页面错位 + Windows 报"无法发送打印任务"
+
+**现象**：电脑点击打印测试页时 Windows 提示"打印出错 / 无法发送打印任务"（EPSON Status Monitor 报错），但打印机实际进纸打印，输出的测试页文字整体旋转/光栅行错位。
+
+**根因**（三处叠加）：
+1. **ZLP 时机错误（页面截断主因）**：`sendToPrinter()` 每次调用（对应一次网络 `client.read`，最多 8192 字节）结束时，若 `len % bulkOutEpMps == 0` 就发 ZLP。而 `8192 % 64 == 0`，几乎每次满缓冲读取都会误发 ZLP，打印机误以为打印数据结束，导致页面截断/错位。
+2. **transfer 队列超时丢数据**：`xQueueReceive(transferQueue, ..., 500ms)` 在打印机处理稍慢、8 个 transfer 全部在途时会超时返回，外层 `break` 直接丢弃剩余未发数据，造成光栅行不连续。
+3. **缺 bulk IN 回传通道**：枚举时只找了 bulk OUT 端点，完全忽略 bulk IN。EPSON Status Monitor 通过 USB bulk IN 查询打印机状态，收不到响应即报错；Windows 打印驱动也依赖同一 TCP 连接回读打印机应答。
+
+**修复**：
+- ZLP 逻辑从 `sendToPrinter()` 中移除，新增独立 `sendPrinterZLP()`；仅在整个打印任务结束（client 断开）、且总字节数为 MPS 整数倍时才发 ZLP。
+- transfer 队列等待从 `pdMS_TO_TICKS(500)` 改为 `portMAX_DELAY`，避免超时节流丢数据。
+- transfer 回调对 `ERROR` / `TIMED_OUT` 状态也执行 `endpoint_halt` + `endpoint_flush` 复位（原仅处理 `STALL`）。
+- 枚举同时检测 bulk IN 端点，连接后提交持续 bulk IN 读取 transfer；回调中收到的 IN 数据存入 `bulkInBuf`，由 `loop()` 打印循环通过同一 TCP `client` 回传 Windows，闭合双向数据流。
+
+**验证**：烧录后切打印模式，Windows 打印测试页不再报错，输出内容方向与排版正常。
+
 ## v5.4.1（2026-10-11）
 
 ### 修复：远控模式 RGB 灯不反映连接状态
