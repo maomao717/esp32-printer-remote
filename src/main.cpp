@@ -1,5 +1,5 @@
 /**
- * ESP32-S3 双模式 USB 桥接器 v5.2.11 - 远控仅保留有线 USB HID
+ * ESP32-S3 双模式 USB 桥接器 v5.3.3 - 打印模式：USB打印机→网络打印 + 打印机信息显示；远控：仅有线 USB HID
  *
  * 模式1 - 打印模式：USB打印机 → 网络打印（RAW端口9100）
  * 模式2 - 远控模式：仅模拟 USB 有线键盘远程控制电脑（蓝牙已禁用）
@@ -97,6 +97,10 @@ static usb_device_handle_t      deviceHandle = NULL;
 static uint8_t                  bulkOutEpAddr = 0;
 static uint16_t                 bulkOutEpMps  = 64;
 static uint8_t                  printerInterfaceNum = 0;
+static String                   printerManufacturer = "";
+static String                   printerProduct = "";
+static String                   printerSerial = "";
+static String                   printerInfoDiag = "";      // 最近一次信息读取诊断
 
 #define TRANSFER_MAX_SIZE 1024
 #define TRANSFER_POOL_SIZE 8
@@ -384,6 +388,172 @@ String lastPrinterStatusRaw = "";
 long lastLoggedPjlCode = -999;
 #endif
 
+// ====================== 打印机信息（USB 字符串描述符） ======================
+// IDF 4.4 没有 5.x 的 usb_host_device_info()（自动返回 str_desc_* 字段），
+// 用客户端控制传输 GET_DESCRIPTOR(STRING) 自行读取，效果等价。
+// 关键：读取在独立的 usb_info 任务中同步等待信号量，完成回调由持续运行的
+// usbHostTask 分发——绝不能在 usbHostTask 内部嵌套 client_handle_events
+// 等自己的回调，否则完成事件永远不会被分发（实测表现：submit 成功但回调
+// 永不来，URB 挂死后后续 submit 全部 err=0x10c 资源占用）。
+static TaskHandle_t printerInfoTaskHandle = NULL;
+static SemaphoreHandle_t printerInfoMutex = NULL;
+static SemaphoreHandle_t xferGraveyardSem = NULL;   // 超时取消 URB 的回调归宿
+static String usbStrDetail;                          // 最近一次控制传输细节（诊断）
+
+static void ctrlXferDoneCb(usb_transfer_t* t) {
+    if (t->context) xSemaphoreGive((SemaphoreHandle_t)t->context);
+}
+
+// 发起一次 STRING 描述符控制读取并同步等待（运行在 usb_info 任务）。
+// index=0 且 langId=0 时读取 LANGID 列表。
+static bool ctrlGetStringDesc(uint8_t index, uint16_t langId, uint8_t* raw, uint8_t wantLen, const char* tag) {
+    if (!deviceHandle) { usbStrDetail = String(tag) + ": 设备句柄为空"; return false; }
+
+    usb_transfer_t* xfer = NULL;
+    size_t total = sizeof(usb_setup_packet_t) + wantLen;
+    esp_err_t err = usb_host_transfer_alloc(total, 0, &xfer);
+    if (err != ESP_OK || !xfer) {
+        usbStrDetail = String(tag) + ": alloc失败 err=0x" + String(err, HEX);
+        Serial.println("[USB-STR] " + usbStrDetail);
+        return false;
+    }
+
+    SemaphoreHandle_t done = xSemaphoreCreateBinary();
+    usb_setup_packet_t* setup = (usb_setup_packet_t*)xfer->data_buffer;
+    setup->bmRequestType = 0x80;   // Device-to-Host | Standard | Device
+    setup->bRequest = USB_B_REQUEST_GET_DESCRIPTOR;
+    setup->wValue = (uint16_t)((USB_B_DESCRIPTOR_TYPE_STRING << 8) | index);
+    setup->wIndex = langId;
+    setup->wLength = wantLen;
+    xfer->device_handle = deviceHandle;
+    xfer->bEndpointAddress = 0;   // EP0
+    xfer->num_bytes = total;
+    xfer->callback = ctrlXferDoneCb;
+    xfer->context = done;
+
+    err = usb_host_transfer_submit_control(clientHandle, xfer);
+    if (err != ESP_OK) {
+        char buf[48]; snprintf(buf, sizeof(buf), ": submit失败 err=0x%x", err);
+        usbStrDetail = String(tag) + buf;
+        Serial.println("[USB-STR] " + usbStrDetail);
+        usb_host_transfer_free(xfer);
+        vSemaphoreDelete(done);
+        return false;
+    }
+
+    bool gotCb = (xSemaphoreTake(done, pdMS_TO_TICKS(2000)) == pdTRUE);
+    if (!gotCb) {
+        usbStrDetail = String(tag) + ": 超时(2000ms无回调)";
+        Serial.println("[USB-STR] " + usbStrDetail);
+        // URB 可能仍在途：回调改导永久 graveyard，清 EP0 取消后再 free
+        xfer->context = xferGraveyardSem;
+        usb_host_endpoint_clear(deviceHandle, 0);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        usb_host_transfer_free(xfer);
+        vSemaphoreDelete(done);
+        return false;
+    }
+
+    bool ok = (xfer->status == USB_TRANSFER_STATUS_COMPLETED);
+    if (ok) {
+        memcpy(raw, xfer->data_buffer + sizeof(usb_setup_packet_t), wantLen);
+        char buf[80];
+        snprintf(buf, sizeof(buf), ": ok actual=%d bLength=%u bType=0x%02x",
+                 xfer->actual_num_bytes, raw[0], raw[1]);
+        usbStrDetail = String(tag) + buf;
+    } else {
+        char buf[64];
+        snprintf(buf, sizeof(buf), ": 传输失败 status=%d actual=%d",
+                 (int)xfer->status, xfer->actual_num_bytes);
+        usbStrDetail = String(tag) + buf;
+    }
+    Serial.println("[USB-STR] " + usbStrDetail);
+
+    usb_host_transfer_free(xfer);
+    vSemaphoreDelete(done);
+    return ok;
+}
+
+// 读取单个字符串描述符并转 ASCII
+static String readUsbString(uint8_t index, uint16_t langId, const char* tag) {
+    if (index == 0) return "";
+    uint8_t raw[255];
+    if (!ctrlGetStringDesc(index, langId, raw, sizeof(raw), tag)) return "";
+    if (raw[1] != USB_B_DESCRIPTOR_TYPE_STRING || raw[0] < 4) {
+        usbStrDetail = String(tag) + ": 描述符类型/长度异常";
+        Serial.println("[USB-STR] " + usbStrDetail);
+        return "";
+    }
+    int charCount = (raw[0] - 2) / 2;   // wData 为 UTF-16LE
+    String out;
+    out.reserve(charCount);
+    for (int i = 0; i < charCount; i++) {
+        uint16_t ch = raw[2 + i * 2] | (raw[3 + i * 2] << 8);
+        if (ch >= 0x20 && ch < 0x7F) out += (char)ch;
+        else if (ch != 0) out += '?';
+    }
+    out.trim();
+    return out;
+}
+
+// 读取打印机厂商/型号/序列号（在 usb_info 任务中运行）
+void readPrinterInfo() {
+    String diag = "";
+    if (!deviceHandle) {
+        if (printerInfoMutex && xSemaphoreTake(printerInfoMutex, pdMS_TO_TICKS(100))) {
+            printerInfoDiag = "设备句柄为空"; xSemaphoreGive(printerInfoMutex);
+        }
+        return;
+    }
+    const usb_device_desc_t* devDesc;
+    if (usb_host_get_device_descriptor(deviceHandle, &devDesc) != ESP_OK) {
+        Serial.println("[USB-STR] 获取设备描述符失败");
+        return;
+    }
+    Serial.printf("[USB-STR] 字符串索引: iManufacturer=%u iProduct=%u iSerial=%u\n",
+                  devDesc->iManufacturer, devDesc->iProduct, devDesc->iSerialNumber);
+
+    // 先读 LANGID 列表（STRING index 0），取设备支持的第一种语言；失败回退 0x0409
+    uint16_t langId = 0x0409;
+    uint8_t langRaw[255];
+    if (deviceHandle && ctrlGetStringDesc(0, 0x0000, langRaw, sizeof(langRaw), "LANGID") &&
+        langRaw[1] == USB_B_DESCRIPTOR_TYPE_STRING && langRaw[0] >= 4) {
+        langId = langRaw[2] | (langRaw[3] << 8);
+        diag += "LANGID=0x" + String(langId, HEX) + "; ";
+        Serial.printf("[USB-STR] 设备 LANGID[0]=0x%04x\n", langId);
+    } else {
+        diag += "LANGID回退0x0409(" + usbStrDetail + "); ";
+        Serial.println("[USB-STR] LANGID 表读取失败，回退 0x0409");
+    }
+
+    String mfr = deviceHandle ? readUsbString(devDesc->iManufacturer, langId, "Manufacturer") : String("");
+    if (mfr.length() == 0 && devDesc->iManufacturer != 0) diag += "MFR失败(" + usbStrDetail + "); ";
+    String prd = deviceHandle ? readUsbString(devDesc->iProduct, langId, "Product") : String("");
+    if (prd.length() == 0 && devDesc->iProduct != 0) diag += "PRD失败(" + usbStrDetail + "); ";
+    String sn  = deviceHandle ? readUsbString(devDesc->iSerialNumber, langId, "Serial") : String("");
+    if (sn.length() == 0 && devDesc->iSerialNumber != 0) diag += "SN失败(" + usbStrDetail + "); ";
+
+    if (printerInfoMutex && xSemaphoreTake(printerInfoMutex, pdMS_TO_TICKS(200))) {
+        printerManufacturer = mfr;
+        printerProduct = prd;
+        printerSerial = sn;
+        printerInfoDiag = diag.length() ? diag : "ok";
+        xSemaphoreGive(printerInfoMutex);
+    }
+    Serial.printf("[USB-STR] 结果: MFR='%s' PRD='%s' SN='%s' diag=%s\n",
+                  mfr.c_str(), prd.c_str(), sn.c_str(),
+                  diag.length() ? diag.c_str() : "ok");
+}
+
+// 打印机信息读取任务：被 NEW_DEV 事件或网页"刷新信息"唤醒
+void printerInfoTask(void* arg) {
+    while (1) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        vTaskDelay(pdMS_TO_TICKS(300));   // 等设备枚举完全就绪
+        if (deviceHandle) readPrinterInfo();
+    }
+}
+
 // ====================== 初始化打印机 ======================
 bool initPrinterDevice(uint8_t devAddr) {
     if (usb_host_device_open(clientHandle, devAddr, &deviceHandle) != ESP_OK) return false;
@@ -515,23 +685,28 @@ void usbEventCallback(const usb_host_client_event_msg_t* msg, void* arg) {
     switch (msg->event) {
         case USB_HOST_CLIENT_EVENT_NEW_DEV:
             if (currentWorkMode == MODE_PRINTER && !deviceConnected) {
-                if (initPrinterDevice(msg->new_dev.address)) { 
-                    deviceConnected = true; 
-                    printerReady = true; 
+                if (initPrinterDevice(msg->new_dev.address)) {
+                    deviceConnected = true;
+                    printerReady = true;
+                    if (printerInfoTaskHandle) xTaskNotifyGive(printerInfoTaskHandle);
                     Serial.println("[USB] Printer connected");
                 }
             }
             break;
-            
+
         case USB_HOST_CLIENT_EVENT_DEV_GONE:
-            if (deviceHandle) { 
-                usb_host_interface_release(clientHandle, deviceHandle, printerInterfaceNum); 
-                usb_host_device_close(clientHandle, deviceHandle); 
-                deviceHandle = NULL; 
+            if (deviceHandle) {
+                usb_host_interface_release(clientHandle, deviceHandle, printerInterfaceNum);
+                usb_host_device_close(clientHandle, deviceHandle);
+                deviceHandle = NULL;
             }
-            deviceConnected = false; 
-            printerReady = false; 
+            deviceConnected = false;
+            printerReady = false;
             bulkOutEpAddr = 0;
+            printerManufacturer = "";
+            printerProduct = "";
+            printerSerial = "";
+            printerInfoDiag = "";
             Serial.println("[USB] Printer disconnected");
             break;
     }
@@ -571,14 +746,19 @@ void initUsbHost() {
     transferQueue = xQueueCreate(TRANSFER_POOL_SIZE, sizeof(usb_transfer_t*));
     for (int i = 0; i < TRANSFER_POOL_SIZE; i++) {
         usb_transfer_t* transfer = NULL;
-        if (usb_host_transfer_alloc(TRANSFER_MAX_SIZE, 0, &transfer) == ESP_OK) { 
-            transfer->callback = printerTransferCallback; 
-            xQueueSend(transferQueue, &transfer, portMAX_DELAY); 
+        if (usb_host_transfer_alloc(TRANSFER_MAX_SIZE, 0, &transfer) == ESP_OK) {
+            transfer->callback = printerTransferCallback;
+            xQueueSend(transferQueue, &transfer, portMAX_DELAY);
         } else {
             Serial.printf("[USB] Transfer alloc failed: %d/%d\n", i, TRANSFER_POOL_SIZE);
         }
     }
-    
+
+    // 打印机信息读取所需的同步对象 + 独立任务
+    printerInfoMutex = xSemaphoreCreateMutex();
+    xferGraveyardSem = xSemaphoreCreateBinary();
+    xTaskCreatePinnedToCore(printerInfoTask, "usb_info", 6144, NULL, 2, &printerInfoTaskHandle, 0);
+
     usbMutex = xSemaphoreCreateMutex();
     xTaskCreatePinnedToCore(usbHostTask, "usb_events", 8192, NULL, 3, NULL, 0);
     
@@ -982,7 +1162,7 @@ void initRemoteMode() {
 void setupWebServer() {
     server.on("/", HTTP_GET, []() {
         String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1'>";
-        html += "<title>ESP32 双模式桥接器 v5.2.11</title><style>";
+        html += "<title>ESP32 双模式桥接器 v5.3.3</title><style>";
         html += "*{margin:0;padding:0;box-sizing:border-box;}";
         html += "body{font-family:'Segoe UI',Arial,sans-serif;background:linear-gradient(135deg,#1a1a2e,#16213e);min-height:100vh;color:#eee;}";
         html += ".container{max-width:1200px;margin:0 auto;padding:20px;}h1{text-align:center;margin-bottom:30px;color:#00d4ff;}";
@@ -1029,6 +1209,7 @@ void setupWebServer() {
         html += "function loadLedStatus(){fetch('/api/led').then(r=>r.json()).then(d=>{document.getElementById('ledToggle').checked=d.enabled;document.getElementById('ledBright').value=d.brightness;document.getElementById('ledBrightVal').textContent=d.brightness;let st=['关闭','WiFi连接中','AP配置','等待打印机','就绪','打印中','重置中','打印机错误'][d.state]||'未知';document.getElementById('ledState').textContent=st;});}";
         html += "function toggleLed(on){fetch('/api/led/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:on})});}";
         html += "function setLedBright(val){document.getElementById('ledBrightVal').textContent=val;fetch('/api/led/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({brightness:parseInt(val)})});}";
+        html += "function refreshPrinterInfo(){let dg=document.getElementById('pinfo_diag');dg.textContent='读取中…';fetch('/api/printer/refresh',{method:'POST'}).then(r=>{if(r.status===409){dg.textContent='打印机未连接，无法读取';return;}setTimeout(()=>{fetch('/api/status').then(r=>r.json()).then(d=>{dg.textContent=d.info_diag?('诊断: '+d.info_diag):'';document.getElementById('pinfo_mfr').innerText=d.printer_ready&&d.manufacturer?d.manufacturer:'—';document.getElementById('pinfo_model').innerText=d.printer_ready&&d.model?d.model:'—';document.getElementById('pinfo_sn').innerText=d.printer_ready&&d.serial?d.serial:'—';});},2500);}).catch(()=>{dg.textContent='刷新请求失败';});}";
         // ---- WiFi 管理 ----
         html += "let savedWifi=[];let scannedWifi=[];";
         html += "function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}";
@@ -1048,9 +1229,9 @@ void setupWebServer() {
         html += "function connectPicked(){let manual=document.getElementById('manualWrap').style.display!=='none';let ssid='';if(manual){ssid=document.getElementById('manualSsid').value.trim();}else{let sel=document.getElementById('scanSelect');if(sel.value===''){alert('请先下拉选择热点，或点“手动输入”添加隐藏网络');return;}ssid=scannedWifi[sel.value].ssid;}if(!ssid){alert('SSID 不能为空');return;}let p=document.getElementById('scanPwd').value;fetch('/api/wifi/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ssid:ssid,password:p})}).then(r=>{if(!r.ok){alert('保存失败');return;}fetch('/api/reboot').catch(()=>{});waitReboot();}).catch(()=>alert('保存失败'));}";
         // 重启后轮询等待设备重新上线
         html += "function waitReboot(){let tip=document.getElementById('rebootTip');tip.style.display='block';tip.innerHTML='&#9203; 已保存，设备正在重启并尝试连接该网络，请不要关闭页面，恢复后将自动刷新……';let sec=0;let timer=setInterval(()=>{sec+=2;let ctrl=new AbortController();setTimeout(()=>ctrl.abort(),3000);fetch('/api/status',{cache:'no-store',signal:ctrl.signal}).then(r=>r.json()).then(d=>{clearInterval(timer);tip.innerHTML='&#9989; 设备已上线，IP：'+d.ip+'，正在刷新页面……';setTimeout(()=>location.reload(),1000);}).catch(()=>{if(sec>=70){clearInterval(timer);tip.innerHTML+='<br>&#9888;&#65039; 70 秒内未发现设备：若新网络与当前不同，请把手机/电脑切换到该网络后访问设备新 IP（也可在串口日志或路由器中查看）。';}});},2000);}";
-        html += "setInterval(()=>{fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('mode_display').innerText=d.mode==='printer'?'🖨️ Printer':'🎮 Remote';document.getElementById('device_status').innerHTML=d.printer_ready?'🖨️ 打印机已连接':(d.mode==='remote'?(d.usb_hid_ready?'🔌 有线已连接':'⏳ 等待 USB 枚举'):'❌ Not Ready');document.getElementById('ip_display').innerText=d.ip;document.getElementById('wifi_display').innerText=d.ssid;document.getElementById('heap_display').innerText=d.heap;});},3000);";
+        html += "setInterval(()=>{fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('mode_display').innerText=d.mode==='printer'?'🖨️ Printer':'🎮 Remote';document.getElementById('device_status').innerHTML=d.printer_ready?'🖨️ 打印机已连接':(d.mode==='remote'?(d.usb_hid_ready?'🔌 有线已连接':'⏳ 等待 USB 枚举'):'❌ Not Ready');document.getElementById('ip_display').innerText=d.ip;document.getElementById('wifi_display').innerText=d.ssid;document.getElementById('heap_display').innerText=d.heap;let ps=document.getElementById('pinfo_status');if(ps){ps.innerHTML=d.printer_ready?\"<span class='online'>&#9679; 就绪</span>\":\"<span class='offline'>&#9679; 未连接</span>\";document.getElementById('pinfo_mfr').innerText=d.printer_ready&&d.manufacturer?d.manufacturer:'—';document.getElementById('pinfo_model').innerText=d.printer_ready&&d.model?d.model:'—';document.getElementById('pinfo_sn').innerText=d.printer_ready&&d.serial?d.serial:'—';let pd=document.getElementById('pinfo_diag');if(pd)pd.textContent=d.info_diag?('诊断: '+d.info_diag):'';}});},3000);";
         html += "window.onload=()=>{connectWS();loadSavedWifi();scanWifi();loadLedStatus();};</script></head><body><div class='container'>";
-        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.3.0</h1>";
+        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.3.3</h1>";
         html += "<div class='mode-switch'><button class='mode-btn printer" + String(currentWorkMode == MODE_PRINTER ? " active" : "") + "' onclick='switchMode(\"printer\")'>🖨️ 打印模式</button>";
         html += "<button class='mode-btn remote" + String(currentWorkMode == MODE_REMOTE ? " active" : "") + "' onclick='switchMode(\"remote\")'>🎮 远控模式</button></div>";
         html += "<div class='card'><h3>📊 系统状态</h3><div class='status-grid'>";
@@ -1061,6 +1242,13 @@ void setupWebServer() {
         html += "<div class='status-item'><div class='status-label'>空闲内存</div><div class='status-value' id='heap_display'>-</div></div>";
         html += "</div></div>";
         html += "<div class='printer-panel'><div class='card'><h3>🖨️ 打印模式</h3><p>RAW 端口：<strong>" + String(PRINT_PORT) + "</strong></p><p>Windows 添加打印机：Standard TCP/IP Port → ESP32 IP → 端口 " + String(PRINT_PORT) + "</p></div></div>";
+        html += "<div class='printer-panel'><div class='card'><h3 style='display:flex;justify-content:space-between;align-items:center;'>📋 打印机信息 <button class='primary' style='font-size:12px;padding:5px 12px;' onclick='refreshPrinterInfo()'>🔄 刷新信息</button></h3><div style='line-height:2;font-size:14px;'>";
+        html += "<div><span style='color:#8be9fd;display:inline-block;width:70px;'>状态</span><span id='pinfo_status'>-</span></div>";
+        html += "<div><span style='color:#8be9fd;display:inline-block;width:70px;'>制造商</span><span id='pinfo_mfr'>-</span></div>";
+        html += "<div><span style='color:#8be9fd;display:inline-block;width:70px;'>型号</span><span id='pinfo_model'>-</span></div>";
+        html += "<div><span style='color:#8be9fd;display:inline-block;width:70px;'>序列号</span><span id='pinfo_sn'>-</span></div>";
+        html += "<div id='pinfo_diag' style='font-size:11px;color:#c98a4b;margin-top:6px;line-height:1.5;word-break:break-all;'></div>";
+        html += "</div></div></div>";
         html += "<div class='remote-panel'><div class='card'><h3>🎮 远控模式</h3>";
         html += "<div class='modifier-row'><div class='modifier' id='mod_ctrl' onclick='toggleModifier(\"ctrl\")'>Ctrl</div><div class='modifier' id='mod_alt' onclick='toggleModifier(\"alt\")'>Alt</div><div class='modifier' id='mod_shift' onclick='toggleModifier(\"shift\")'>Shift</div><div class='modifier' id='mod_gui' onclick='toggleModifier(\"gui\")'>Win</div></div>";
         html += "<div class='text-input'><input type='text' id='textInput' placeholder='仅支持英文/数字/符号，中文请切换电脑输入法后敲拼音'><button class='primary' onclick='sendText()'>📤 发送</button></div><div class='keyboard'>";
@@ -1099,20 +1287,45 @@ void setupWebServer() {
     });
     
     server.on("/api/status", HTTP_GET, []() {
-        StaticJsonDocument<256> doc;
+        StaticJsonDocument<768> doc;
         doc["mode"] = currentWorkMode == MODE_PRINTER ? "printer" : "remote";
-        doc["printer_ready"] = printerReady; 
+        doc["printer_ready"] = printerReady;
+        // 拷贝打印机信息到局部变量再序列化，避免与 usb_info 任务的写入竞态
+        String mfr, prd, sn, infoDiag;
+        if (printerInfoMutex && xSemaphoreTake(printerInfoMutex, pdMS_TO_TICKS(100))) {
+            mfr = printerManufacturer; prd = printerProduct;
+            sn = printerSerial; infoDiag = printerInfoDiag;
+            xSemaphoreGive(printerInfoMutex);
+        }
+        doc["manufacturer"] = mfr;
+        doc["model"] = prd;
+        doc["serial"] = sn;
+        doc["info_diag"] = infoDiag;
         doc["usb_hid_ready"] = usbHidReady; 
         doc["ble_ready"] = bleReady;
         doc["ip"] = (currentNetMode == MODE_WIFI_CLIENT && WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
         doc["ssid"] = (currentNetMode == MODE_WIFI_CLIENT && WiFi.status() == WL_CONNECTED) ? WiFi.SSID() : AP_SSID;
         doc["heap"] = ESP.getFreeHeap(); 
         doc["ble_connected"] = bleReady ? bleKeyboard.isConnected() : false;
-        String response; 
-        serializeJson(doc, response); 
+        String response;
+        serializeJson(doc, response);
         server.send(200, "application/json", response);
     });
-    
+
+    // 手动触发重新读取打印机字符串描述符（由 usb_info 任务异步执行）
+    server.on("/api/printer/refresh", HTTP_POST, []() {
+        if (printerReady && deviceHandle && printerInfoTaskHandle) {
+            if (printerInfoMutex && xSemaphoreTake(printerInfoMutex, pdMS_TO_TICKS(100))) {
+                printerInfoDiag = "读取中…";
+                xSemaphoreGive(printerInfoMutex);
+            }
+            xTaskNotifyGive(printerInfoTaskHandle);
+            server.send(200, "application/json", "{\"status\":\"ok\"}");
+        } else {
+            server.send(409, "application/json", "{\"status\":\"no_printer\"}");
+        }
+    });
+
     server.on("/api/mode", HTTP_GET, []() {
         if (server.hasArg("mode")) {
             String mode = server.arg("mode");
@@ -1246,14 +1459,14 @@ void setupWebServer() {
 void setup() {
     Serial.begin(115200); 
     delay(1000);
-    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.3.0 ===\n");
+    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.3.3 ===\n");
     
     // RGB LED 初始化
     pixel.begin();
     pixel.show(); // 默认关闭
-    loadLedSettings();
-    
-    prefs.begin("usb_bridge", false); 
+
+    prefs.begin("usb_bridge", false);
+    loadLedSettings();   // 必须在 prefs.begin 之后，否则读到的全是默认值
     loadWiFiConfigs();
     
     currentWorkMode = (prefs.getInt("work_mode", 1) == 0) ? MODE_PRINTER : MODE_REMOTE;

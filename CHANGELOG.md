@@ -1,5 +1,30 @@
 # 更新日志
 
+## v5.3.3（2026-10-11）
+
+### 新增：网页显示打印机信息（自 ESP32-S3-PrintServer 移植）
+
+**功能**：
+- 打印模式新增「📋 打印机信息」卡片：状态徽章（就绪/未连接）+ 制造商/型号/序列号，随 3 秒状态轮询自动更新
+- 读取 USB 字符串描述符（`GET_DESCRIPTOR(STRING)`，先取设备 LANGID 表再按语言读取），实测 EPSON L310 返回 `EPSON` / `EPSON L310 Series` / `5648564B3332363952`
+- 卡片提供「🔄 刷新信息」按钮（`POST /api/printer/refresh`），`/api/status` 新增 `manufacturer` / `model` / `serial` / `info_diag` 字段；`info_diag` 暴露每步读取细节（LANGID、submit 错误码、超时），接打印机时 COM 口不可用也能通过网络定位问题
+
+**实现要点**：ESP-IDF 4.4 没有 5.x 的 `usb_host_device_info()`（PrintServer 所用 EspUsbHost 库即依赖该 API），故用原生控制传输自行实现，**无需升级 IDF**。读取在独立 `usb_info` 任务中 submit + 信号量等待，`usbHostTask` 保持自由运行分发完成回调；跨任务访问信息字符串用 mutex 保护。
+
+### 修复：RGB 灯开关/亮度重启后丢失
+
+**根因**：`setup()` 中 `loadLedSettings()` 在 `prefs.begin("usb_bridge")` **之前**执行——NVS 尚未打开，读取必然失败，每次开机都落回默认值（开灯/亮度 64）。保存逻辑本身正常。调换顺序后修复，实测关灯+亮度 1 重启后正确恢复。
+
+### 修复：打印机信息控制传输死锁（排查过程）
+
+**现象**：首版读取逻辑 submit 成功但完成回调 1500ms 内永不到，首个 URB 挂死后后续 submit 全部返回 `err=0x10c`（资源占用）。
+
+**根因**：读取代码在 `usbHostTask` 内部嵌套调用 `usb_host_client_handle_events()` 等待自己任务的完成事件，完成事件永远不会被分发。改为独立任务 + 信号量模式（与 EspUsbHost 库的同步控制传输实现一致），超时用 `usb_host_endpoint_clear(EP0)` 清理在途 URB。
+
+### 工程：新增项目技能 esp32-otg-printer-debug
+
+记录硬件约束：OTG 原生口无 VBUS 供电，接打印机必须拔掉 COM3 数据线换带供电 OTG 线，打印机真机测试期间无法抓串口/烧录，诊断一律走网络 API。
+
 ## v5.3.0（2026-10-10）
 
 ### 新增：RGB 指示灯状态显示 + 网页亮度/开关控制（自 ESP32-S3-PrintServer 移植）

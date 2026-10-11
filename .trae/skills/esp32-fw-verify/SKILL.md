@@ -15,6 +15,7 @@ description: ESP32-S3 桥接器固件的编译、COM3 烧录、联网后 API 回
 - 烧录后必须等 **12~14 秒**再测 API（WiFi 联网耗时）
 - Shell 工具跑 pio/git 必须加 `dangerouslyDisableSandbox=true`（cwd 用工程根目录）
 - 用户习惯：**真机实测通过后才提交推送**；CHANGELOG 用中文「现象/根因/修复/验证」格式
+- **COM3 与 OTG 打印机物理互斥**：OTG 口无供电，接打印机时 COM 线必须拔掉换带供电 OTG 线，打印机连着时没有 COM3，**不能抓串口/烧录**。打印机真机测试一律走网络 API 诊断（`/api/status` 的 `info_diag` 等），不要提示用户"插着打印机抓串口"。详见 esp32-otg-printer-debug 技能。
 
 ## 标准流程
 
