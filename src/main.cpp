@@ -1,5 +1,5 @@
 /**
- * ESP32-S3 双模式 USB 桥接器 v5.4.0 - 打印模式：USB打印机→网络打印+打印机信息；远控：有线 USB HID + 蓝牙 BLE HID
+ * ESP32-S3 双模式 USB 桥接器 v5.4.1 - 打印模式：USB打印机→网络打印+打印机信息；远控：有线 USB HID + 蓝牙 BLE HID
  *
  * 模式1 - 打印模式：USB打印机 → 网络打印（RAW端口9100）
  * 模式2 - 远控模式：模拟 USB 有线键盘 + BLE 蓝牙键盘远程控制电脑
@@ -140,6 +140,7 @@ void updateLed() {
             blink = true; periodMs = 400;
             break;
         case LED_STATE_WAITING_PRINTER:
+        case LED_STATE_REMOTE_OFFLINE:
             color = pixel.Color(255, 0, 0);
             blink = false;
             break;
@@ -1198,7 +1199,7 @@ void initRemoteMode() {
 void setupWebServer() {
     server.on("/", HTTP_GET, []() {
         String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1'>";
-        html += "<title>ESP32 双模式桥接器 v5.4.0</title><style>";
+        html += "<title>ESP32 双模式桥接器 v5.4.1</title><style>";
         html += "*{margin:0;padding:0;box-sizing:border-box;}";
         html += "body{font-family:'Segoe UI',Arial,sans-serif;background:linear-gradient(135deg,#1a1a2e,#16213e);min-height:100vh;color:#eee;}";
         html += ".container{max-width:1200px;margin:0 auto;padding:20px;}h1{text-align:center;margin-bottom:30px;color:#00d4ff;}";
@@ -1268,7 +1269,7 @@ void setupWebServer() {
         html += "function waitReboot(){let tip=document.getElementById('rebootTip');tip.style.display='block';tip.innerHTML='&#9203; 已保存，设备正在重启并尝试连接该网络，请不要关闭页面，恢复后将自动刷新……';let sec=0;let timer=setInterval(()=>{sec+=2;let ctrl=new AbortController();setTimeout(()=>ctrl.abort(),3000);fetch('/api/status',{cache:'no-store',signal:ctrl.signal}).then(r=>r.json()).then(d=>{clearInterval(timer);tip.innerHTML='&#9989; 设备已上线，IP：'+d.ip+'，正在刷新页面……';setTimeout(()=>location.reload(),1000);}).catch(()=>{if(sec>=70){clearInterval(timer);tip.innerHTML+='<br>&#9888;&#65039; 70 秒内未发现设备：若新网络与当前不同，请把手机/电脑切换到该网络后访问设备新 IP（也可在串口日志或路由器中查看）。';}});},2000);}";
         html += "setInterval(()=>{fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('mode_display').innerText=d.mode==='printer'?'🖨️ Printer':'🎮 Remote';document.getElementById('device_status').innerHTML=d.printer_ready?'🖨️ 打印机已连接':(d.mode==='remote'?(d.usb_hid_ready?'🔌 有线已连接':(d.ble_connected?'🔵 蓝牙已连接':'⏳ 等待连接')):'❌ Not Ready');document.getElementById('ip_display').innerText=d.ip;document.getElementById('wifi_display').innerText=d.ssid;document.getElementById('heap_display').innerText=d.heap;let ps=document.getElementById('pinfo_status');if(ps){ps.innerHTML=d.printer_ready?\"<span class='online'>&#9679; 就绪</span>\":\"<span class='offline'>&#9679; 未连接</span>\";document.getElementById('pinfo_mfr').innerText=d.printer_ready&&d.manufacturer?d.manufacturer:'—';document.getElementById('pinfo_model').innerText=d.printer_ready&&d.model?d.model:'—';document.getElementById('pinfo_sn').innerText=d.printer_ready&&d.serial?d.serial:'—';let pd=document.getElementById('pinfo_diag');if(pd)pd.textContent=d.info_diag?('诊断: '+d.info_diag):'';}});},3000);";
         html += "window.onload=()=>{connectWS();loadSavedWifi();scanWifi();loadLedStatus();};</script></head><body><div class='container'>";
-        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.4.0</h1>";
+        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.4.1</h1>";
         html += "<div class='mode-switch'><button class='mode-btn printer" + String(currentWorkMode == MODE_PRINTER ? " active" : "") + "' onclick='switchMode(\"printer\")'>🖨️ 打印模式</button>";
         html += "<button class='mode-btn remote" + String(currentWorkMode == MODE_REMOTE ? " active" : "") + "' onclick='switchMode(\"remote\")'>🎮 远控模式</button></div>";
         html += "<div class='card'><h3>📊 系统状态</h3><div class='status-grid'>";
@@ -1519,7 +1520,7 @@ void setupWebServer() {
 void setup() {
     Serial.begin(115200); 
     delay(1000);
-    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.4.0 ===\n");
+    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.4.1 ===\n");
     
     // RGB LED 初始化
     pixel.begin();
@@ -1577,9 +1578,12 @@ void loop() {
             Serial.printf("[BLE] 连接状态: %s (已绑定设备数=%d)\n", bleConnectedNow ? "已连接" : "已断开", bondNum);
             lastBleConnected = bleConnectedNow;
         }
-        // 远控模式 LED：绿色常亮表示就绪
-        if (currentLedState != LED_STATE_IDLE_READY) {
-            setLedState(LED_STATE_IDLE_READY);
+        // 远控模式 LED：绿色常亮 = 已连接（有线或蓝牙任一），红色常亮 = 均未连接
+        bool remoteConnected = usbHidReady || bleConnectedNow;
+        if (remoteConnected) {
+            if (currentLedState != LED_STATE_IDLE_READY) setLedState(LED_STATE_IDLE_READY);
+        } else {
+            if (currentLedState != LED_STATE_REMOTE_OFFLINE) setLedState(LED_STATE_REMOTE_OFFLINE);
         }
     }
 

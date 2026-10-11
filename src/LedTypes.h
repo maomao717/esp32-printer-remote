@@ -10,5 +10,6 @@ enum LedState {
   LED_STATE_IDLE_READY,       // 绿色常亮 — 就绪
   LED_STATE_PRINTING,         // 绿色闪烁 — 打印中
   LED_STATE_RESET_HELD,       // 红色闪烁 — 重置按钮按住
-  LED_STATE_PRINTER_ERROR     // 黄色闪烁 — 打印机错误/状态未知
+  LED_STATE_PRINTER_ERROR,    // 黄色闪烁 — 打印机错误/状态未知
+  LED_STATE_REMOTE_OFFLINE    // 红色常亮 — 远控模式有线与蓝牙均未连接
 };
