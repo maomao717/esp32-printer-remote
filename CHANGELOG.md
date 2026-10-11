@@ -1,5 +1,29 @@
 # 更新日志
 
+## v5.4.0（2026-10-11）
+
+### 恢复远控模式蓝牙（v5.2.11 起禁用），修复重启后无法自动重连
+
+**现象**：远控模式蓝牙禁用已久（v5.2.5~v5.2.10 排查结论为"底层缺陷"）。本次按 T-vK/ESP32-BLE-Keyboard issues #152/#169 的方案恢复并修复，实测经历三次阶段：①配对即失败（Windows 报"请尝试重新连接设备"，串口无任何 SMP 事件）；②配对成功但设备重启后 Windows 以约 2 秒周期反复连接/断开（断开风暴，`DISCONNECT reason=0x3d`）；③修复后重启 16 秒内自动重连且长时间零断开。
+
+**根因**（三处叠加，逐一定位）：
+1. **GAP 诊断回调误用**：`esp_ble_gap_register_callback()` 会**替换**库内部注册在 `BLEDevice.cpp` 的 GAP 处理器（`gapEventHandler`），SMP 安全请求无人应答，配对必然失败。必须用 `BLEDevice::setCustomGapHandler()`（库处理完后追加调用）。
+2. **清绑定接口无效**：原实现仅用 `Preferences` 清 NVS `bt_config` 命名空间，但绑定记录由 Bluedroid 缓存在 RAM 并按自有结构管理，NVS 清了 RAM 会还原——旧 LTK 残留导致设备端始终存着一份过期绑定。
+3. **重连断开风暴（核心）**：设备重启后 Bluedroid btm 层对重连连接**不发起任何安全流程**（无 SEC_REQ、无 SMP 事件），Windows 侧主动加密得不到应答即断开（0x3d）。即使两端密钥全新且匹配、绑定地址一致、重启后绑定完好保留，也照样风暴——纯 Bluedroid 层缺陷，与密钥持久化无关。
+
+**修复**：
+- 补丁库固化到 `lib/ESP32-BLE-Keyboard/`（0.3.2 + S3 补丁）：认证模式 `ESP_LE_AUTH_REQ_SC_MITM_BOND` → `ESP_LE_AUTH_BOND` + `setCapability(ESP_IO_CAP_NONE)`（Legacy Just Works 配对+绑定，S3 纯 BLE 无 Classic BT 不支持 SC/MITM）；`platformio.ini` 移除远程依赖改用本地库
+- GAP 诊断回调改用 `setCustomGapHandler`，打印 SEC_REQ/AUTH_CMPL/KEY_EVT/ADV_START/REMOVE_BOND 事件
+- `clearbonds` 接口改用官方 API：`esp_ble_get_bond_device_list` + 逐个 `esp_ble_remove_bond_device`（实测 `REMOVE_BOND status=0`，重启后绑定数归 0）；网页远控卡片新增「🧹 清除蓝牙绑定并重启」按钮
+- **重连风暴根治**：补丁库增加 `onConnect(pServer, param)` 重载，连接建立即由设备端调用 `esp_ble_set_encryption(对端地址, ESP_BLE_SEC_ENCRYPT_NO_MITM)` **强制发起加密协商**——绑定有效则直接完成加密（`AUTH_CMPL success=1`），否则触发重新配对
+- 设备名 `"ESP32 Remote"` → `"ESP32 Remote v3"`（避开 Windows 旧 SC 模式 LTK 缓存）；PnP 版本号跟随固件 sketch MD5 前 6 位 hex 动态生成，防 HID 描述符缓存
+- main.cpp 恢复蓝牙：`bleKeyboard.begin()` + 有线 USB HID 双通道并存（发送逻辑"有线优先、BLE 回落"）；网页状态恢复显示 🔌有线/🔵蓝牙/⏳等待连接；loop 增加 BLE 连接边沿日志与绑定数；`/api/status` 含 `ble_ready`/`ble_connected`
+- 诊断增强：启动与连接边沿打印绑定设备 MAC 列表（`esp_ble_get_bond_device_list`），断开事件打印 reason 与对端地址（库内 `onDisconnect(pServer, param)` 重载）
+
+**验证**：Windows 端删除旧设备（设置+设备管理器）+ 设备端清绑定后全新配对（SEC_REQ → KEY_EVT×3 → AUTH_CMPL success=1）；设备重启后自动重连 16 秒内完成，持续 132 秒 30/30 次轮询全部在线、零断开、零风暴；网页键盘/媒体键实测输入正常。绑定跨重启持久化（重启后绑定数=1、MAC 正确）。
+
+**遗留说明**：PnP 版本号随固件变化，若 Windows 曾配对旧版本固件，重连可能因 HID 缓存异常需删除设备重新配对一次（设备端绑定可用网页按钮或 `/api/ble/clearbonds` 清除）。
+
 ## v5.3.3（2026-10-11）
 
 ### 新增：网页显示打印机信息（自 ESP32-S3-PrintServer 移植）

@@ -1,8 +1,9 @@
 /**
- * ESP32-S3 双模式 USB 桥接器 v5.3.3 - 打印模式：USB打印机→网络打印 + 打印机信息显示；远控：仅有线 USB HID
+ * ESP32-S3 双模式 USB 桥接器 v5.4.0 - 打印模式：USB打印机→网络打印+打印机信息；远控：有线 USB HID + 蓝牙 BLE HID
  *
  * 模式1 - 打印模式：USB打印机 → 网络打印（RAW端口9100）
- * 模式2 - 远控模式：仅模拟 USB 有线键盘远程控制电脑（蓝牙已禁用）
+ * 模式2 - 远控模式：模拟 USB 有线键盘 + BLE 蓝牙键盘远程控制电脑
+ *         BLE 使用 lib/ESP32-BLE-Keyboard 补丁版（ESP_LE_AUTH_BOND，见 issues #152 #169）
  */
 #include <WiFi.h>
 #include <esp_wifi.h>
@@ -233,7 +234,7 @@ public:
 
 WiredKeyboardHID usbWiredKeyboard;
 USBHIDConsumerControl usbWiredConsumer;
-BleKeyboard bleKeyboard("ESP32 Remote", "Espressif", 100);
+BleKeyboard bleKeyboard("ESP32 Remote v3", "Espressif", 100);
 
 volatile bool ctrlPressed = false;
 volatile bool altPressed = false;
@@ -1106,6 +1107,23 @@ void switchWorkMode(WorkMode newMode) {
 }
 
 // ====================== 初始化远控模式 ======================
+// 打印当前 Bluedroid 已保存的绑定设备列表（含 MAC，用于核对密钥归属）
+void logBondedDevices() {
+    int num = esp_ble_get_bond_device_num();
+    Serial.printf("[BLE] 已绑定设备数=%d\n", num);
+    if (num > 0) {
+        esp_ble_bond_dev_t list[16];
+        int cnt = num > 16 ? 16 : num;
+        if (esp_ble_get_bond_device_list(&cnt, list) == ESP_OK) {
+            for (int i = 0; i < cnt; i++) {
+                uint8_t* b = list[i].bd_addr;
+                Serial.printf("[BLE]   绑定[%d]: %02x:%02x:%02x:%02x:%02x:%02x\n",
+                    i, b[0], b[1], b[2], b[3], b[4], b[5]);
+            }
+        }
+    }
+}
+
 // BLE GAP 诊断回调：抓配对完成状态、密钥交换、更新连接参数等关键事件
 void bleGapDiagHandler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param) {
     switch (event) {
@@ -1127,8 +1145,11 @@ void bleGapDiagHandler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* par
                 param->update_conn_params.latency,
                 param->update_conn_params.timeout);
             break;
+        case ESP_GAP_BLE_ADV_START_COMPLETE_EVT:
+            Serial.printf("[BLE] ADV_START status=%d\n", param->adv_start_cmpl.status);
+            break;
         case ESP_GAP_BLE_REMOVE_BOND_DEV_COMPLETE_EVT:
-            Serial.println("[BLE] REMOVE_BOND_DEV_COMPLETE");
+            Serial.printf("[BLE] REMOVE_BOND_DEV_COMPLETE status=%d\n", param->remove_bond_dev_cmpl.status);
             break;
         case ESP_GAP_BLE_CLEAR_BOND_DEV_COMPLETE_EVT:
             Serial.println("[BLE] CLEAR_BOND_DEV_COMPLETE");
@@ -1151,18 +1172,33 @@ void initRemoteMode() {
     usbWiredConsumer.begin();
     USB.begin();   // 初始化 TinyUSB（全局只能调用一次）
 
-    // ---- 蓝牙已禁用：v5.2.10 调查确认 Bluedroid 在 S3 上重启后无法恢复加密会话 ----
-    // 保留对象与 bleReady=false，所有发送路径因 bleReady/isConnected 为 false 自动跳过
+    // ---- 蓝牙 BLE HID ----
+    // v5.4.0：恢复蓝牙通道。库使用 lib/ESP32-BLE-Keyboard 本地补丁版，
+    // 认证模式 ESP_LE_AUTH_BOND（Legacy Just Works 配对+绑定，无 MITM），
+    // 适配 S3 纯 BLE 芯片（T-vK/ESP32-BLE-Keyboard issues #152 #169）。
+    // PnP 版本跟随固件 MD5，防止 Windows 缓存旧 HID 描述符。
+    uint32_t sketchHash = ESP.getSketchMD5().length() > 0 ?
+        (uint32_t)strtoul(ESP.getSketchMD5().substring(0, 6).c_str(), NULL, 16) : 0x0540;
+    bleKeyboard.set_version((uint16_t)(sketchHash & 0xFFFF));
+    bleKeyboard.begin();
+    bleReady = true;
+    // 诊断钩子必须用 BLEDevice::setCustomGapHandler（库内部 gapEventHandler
+    // 处理完后追加调用）。绝不能用 esp_ble_gap_register_callback——那会
+    // 替换库内部处理器，导致 SEC_REQ 安全响应无人处理，配对必然失败。
+    BLEDevice::setCustomGapHandler(bleGapDiagHandler);
+
     remoteReady = true;
 
-    Serial.printf("[Remote] Wired USB HID ready (BLE disabled)\n");
+    Serial.printf("[Remote] Wired USB HID + BLE ready, PnP v=0x%04X\n",
+                  (uint16_t)(sketchHash & 0xFFFF));
+    logBondedDevices();
 }
 
 // ====================== 网页服务器 ======================
 void setupWebServer() {
     server.on("/", HTTP_GET, []() {
         String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1'>";
-        html += "<title>ESP32 双模式桥接器 v5.3.3</title><style>";
+        html += "<title>ESP32 双模式桥接器 v5.4.0</title><style>";
         html += "*{margin:0;padding:0;box-sizing:border-box;}";
         html += "body{font-family:'Segoe UI',Arial,sans-serif;background:linear-gradient(135deg,#1a1a2e,#16213e);min-height:100vh;color:#eee;}";
         html += ".container{max-width:1200px;margin:0 auto;padding:20px;}h1{text-align:center;margin-bottom:30px;color:#00d4ff;}";
@@ -1210,6 +1246,7 @@ void setupWebServer() {
         html += "function toggleLed(on){fetch('/api/led/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:on})});}";
         html += "function setLedBright(val){document.getElementById('ledBrightVal').textContent=val;fetch('/api/led/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({brightness:parseInt(val)})});}";
         html += "function refreshPrinterInfo(){let dg=document.getElementById('pinfo_diag');dg.textContent='读取中…';fetch('/api/printer/refresh',{method:'POST'}).then(r=>{if(r.status===409){dg.textContent='打印机未连接，无法读取';return;}setTimeout(()=>{fetch('/api/status').then(r=>r.json()).then(d=>{dg.textContent=d.info_diag?('诊断: '+d.info_diag):'';document.getElementById('pinfo_mfr').innerText=d.printer_ready&&d.manufacturer?d.manufacturer:'—';document.getElementById('pinfo_model').innerText=d.printer_ready&&d.model?d.model:'—';document.getElementById('pinfo_sn').innerText=d.printer_ready&&d.serial?d.serial:'—';});},2500);}).catch(()=>{dg.textContent='刷新请求失败';});}";
+        html += "function clearBleBonds(){if(!confirm('确定清除设备端蓝牙绑定？设备将重启。请先在电脑端删除旧的 ESP32 Remote 设备，重启后重新配对 ESP32 Remote v3。'))return;fetch('/api/ble/clearbonds').then(()=>alert('设备正在重启，请重新配对')).catch(()=>alert('请求失败'));}";
         // ---- WiFi 管理 ----
         html += "let savedWifi=[];let scannedWifi=[];";
         html += "function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}";
@@ -1229,9 +1266,9 @@ void setupWebServer() {
         html += "function connectPicked(){let manual=document.getElementById('manualWrap').style.display!=='none';let ssid='';if(manual){ssid=document.getElementById('manualSsid').value.trim();}else{let sel=document.getElementById('scanSelect');if(sel.value===''){alert('请先下拉选择热点，或点“手动输入”添加隐藏网络');return;}ssid=scannedWifi[sel.value].ssid;}if(!ssid){alert('SSID 不能为空');return;}let p=document.getElementById('scanPwd').value;fetch('/api/wifi/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ssid:ssid,password:p})}).then(r=>{if(!r.ok){alert('保存失败');return;}fetch('/api/reboot').catch(()=>{});waitReboot();}).catch(()=>alert('保存失败'));}";
         // 重启后轮询等待设备重新上线
         html += "function waitReboot(){let tip=document.getElementById('rebootTip');tip.style.display='block';tip.innerHTML='&#9203; 已保存，设备正在重启并尝试连接该网络，请不要关闭页面，恢复后将自动刷新……';let sec=0;let timer=setInterval(()=>{sec+=2;let ctrl=new AbortController();setTimeout(()=>ctrl.abort(),3000);fetch('/api/status',{cache:'no-store',signal:ctrl.signal}).then(r=>r.json()).then(d=>{clearInterval(timer);tip.innerHTML='&#9989; 设备已上线，IP：'+d.ip+'，正在刷新页面……';setTimeout(()=>location.reload(),1000);}).catch(()=>{if(sec>=70){clearInterval(timer);tip.innerHTML+='<br>&#9888;&#65039; 70 秒内未发现设备：若新网络与当前不同，请把手机/电脑切换到该网络后访问设备新 IP（也可在串口日志或路由器中查看）。';}});},2000);}";
-        html += "setInterval(()=>{fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('mode_display').innerText=d.mode==='printer'?'🖨️ Printer':'🎮 Remote';document.getElementById('device_status').innerHTML=d.printer_ready?'🖨️ 打印机已连接':(d.mode==='remote'?(d.usb_hid_ready?'🔌 有线已连接':'⏳ 等待 USB 枚举'):'❌ Not Ready');document.getElementById('ip_display').innerText=d.ip;document.getElementById('wifi_display').innerText=d.ssid;document.getElementById('heap_display').innerText=d.heap;let ps=document.getElementById('pinfo_status');if(ps){ps.innerHTML=d.printer_ready?\"<span class='online'>&#9679; 就绪</span>\":\"<span class='offline'>&#9679; 未连接</span>\";document.getElementById('pinfo_mfr').innerText=d.printer_ready&&d.manufacturer?d.manufacturer:'—';document.getElementById('pinfo_model').innerText=d.printer_ready&&d.model?d.model:'—';document.getElementById('pinfo_sn').innerText=d.printer_ready&&d.serial?d.serial:'—';let pd=document.getElementById('pinfo_diag');if(pd)pd.textContent=d.info_diag?('诊断: '+d.info_diag):'';}});},3000);";
+        html += "setInterval(()=>{fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('mode_display').innerText=d.mode==='printer'?'🖨️ Printer':'🎮 Remote';document.getElementById('device_status').innerHTML=d.printer_ready?'🖨️ 打印机已连接':(d.mode==='remote'?(d.usb_hid_ready?'🔌 有线已连接':(d.ble_connected?'🔵 蓝牙已连接':'⏳ 等待连接')):'❌ Not Ready');document.getElementById('ip_display').innerText=d.ip;document.getElementById('wifi_display').innerText=d.ssid;document.getElementById('heap_display').innerText=d.heap;let ps=document.getElementById('pinfo_status');if(ps){ps.innerHTML=d.printer_ready?\"<span class='online'>&#9679; 就绪</span>\":\"<span class='offline'>&#9679; 未连接</span>\";document.getElementById('pinfo_mfr').innerText=d.printer_ready&&d.manufacturer?d.manufacturer:'—';document.getElementById('pinfo_model').innerText=d.printer_ready&&d.model?d.model:'—';document.getElementById('pinfo_sn').innerText=d.printer_ready&&d.serial?d.serial:'—';let pd=document.getElementById('pinfo_diag');if(pd)pd.textContent=d.info_diag?('诊断: '+d.info_diag):'';}});},3000);";
         html += "window.onload=()=>{connectWS();loadSavedWifi();scanWifi();loadLedStatus();};</script></head><body><div class='container'>";
-        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.3.3</h1>";
+        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.4.0</h1>";
         html += "<div class='mode-switch'><button class='mode-btn printer" + String(currentWorkMode == MODE_PRINTER ? " active" : "") + "' onclick='switchMode(\"printer\")'>🖨️ 打印模式</button>";
         html += "<button class='mode-btn remote" + String(currentWorkMode == MODE_REMOTE ? " active" : "") + "' onclick='switchMode(\"remote\")'>🎮 远控模式</button></div>";
         html += "<div class='card'><h3>📊 系统状态</h3><div class='status-grid'>";
@@ -1260,7 +1297,9 @@ void setupWebServer() {
         html += "</div><div style='margin-top:15px;'><h4>🎵 媒体控制</h4><div class='media-row'>";
         const char* media[] = {"volup","voldown","mute","playpause","next","prev"};
         for(auto& m : media) html += "<div class='key' onclick='sendMedia(\"" + String(m) + "\")'>" + String(m) + "</div>";
-        html += "</div></div></div></div>";
+        html += "</div></div>";
+        html += "<div style='margin-top:15px;'><h4>🔵 蓝牙</h4><p style='font-size:12px;color:#aaa;margin:6px 0;'>设备名：<strong>ESP32 Remote v3</strong>。配对异常/重连风暴时，先在电脑端删除设备，再点此按钮清除设备端绑定后重新配对。</p><button class='danger' onclick='clearBleBonds()'>🧹 清除蓝牙绑定并重启</button></div>";
+        html += "</div></div>";
         html += "<div class='card'><h3>📶 WiFi 管理</h3>";
         html += "<h4 style='margin:4px 0 10px;color:#8be9fd;'>已保存的网络</h4><div id='savedWifi'>加载中...</div>";
         html += "<button class='danger' onclick='clearWifi()'>🗑️ 清空全部</button>";
@@ -1324,6 +1363,27 @@ void setupWebServer() {
         } else {
             server.send(409, "application/json", "{\"status\":\"no_printer\"}");
         }
+    });
+
+    // 清除设备端蓝牙绑定并重启（配合电脑端删除设备后重新配对）
+    server.on("/api/ble/clearbonds", HTTP_GET, []() {
+        // 必须走 Bluedroid 官方删除接口：绑定记录由 Bluedroid 缓存在 RAM 并
+        // 按自己的存储结构管理，仅用 Preferences 清 NVS 命名空间清不干净，
+        // 旧 LTK 残留会导致重连加密失败（0x3d 断开风暴）。
+        int num = esp_ble_get_bond_device_num();
+        if (num > 0) {
+            esp_ble_bond_dev_t list[16];
+            int cnt = num > 16 ? 16 : num;
+            if (esp_ble_get_bond_device_list(&cnt, list) == ESP_OK) {
+                for (int i = 0; i < cnt; i++) {
+                    esp_ble_remove_bond_device(list[i].bd_addr);
+                }
+            }
+        }
+        Serial.printf("[BLE] 已请求删除 %d 条绑定（网页触发），即将重启\n", num);
+        server.send(200, "application/json", "{\"status\":\"ok\"}");
+        delay(800);  // 等 REMOVE_BOND 完成事件与存储落盘
+        ESP.restart();
     });
 
     server.on("/api/mode", HTTP_GET, []() {
@@ -1459,7 +1519,7 @@ void setupWebServer() {
 void setup() {
     Serial.begin(115200); 
     delay(1000);
-    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.3.3 ===\n");
+    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.4.0 ===\n");
     
     // RGB LED 初始化
     pixel.begin();
@@ -1509,6 +1569,14 @@ void loop() {
     // 远控模式：动态检测有线 USB HID 是否已被主机枚举
     if (currentWorkMode == MODE_REMOTE) {
         usbHidReady = usbWiredKeyboard.ready();
+        // BLE 连接状态边沿日志（诊断重启重连/断开风暴）
+        static bool lastBleConnected = false;
+        bool bleConnectedNow = bleReady && bleKeyboard.isConnected();
+        if (bleConnectedNow != lastBleConnected) {
+            int bondNum = esp_ble_get_bond_device_num();
+            Serial.printf("[BLE] 连接状态: %s (已绑定设备数=%d)\n", bleConnectedNow ? "已连接" : "已断开", bondNum);
+            lastBleConnected = bleConnectedNow;
+        }
         // 远控模式 LED：绿色常亮表示就绪
         if (currentLedState != LED_STATE_IDLE_READY) {
             setLedState(LED_STATE_IDLE_READY);
