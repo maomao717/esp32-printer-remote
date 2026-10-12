@@ -1,5 +1,5 @@
 /**
- * ESP32-S3 双模式 USB 桥接器 v5.4.3 - 打印模式：USB打印机→网络打印+打印机信息；远控：有线 USB HID + 蓝牙 BLE HID
+ * ESP32-S3 双模式 USB 桥接器 v5.4.4 - 打印模式：USB打印机→网络打印+打印机信息；远控：有线 USB HID + 蓝牙 BLE HID
  *
  * 模式1 - 打印模式：USB打印机 → 网络打印（RAW端口9100）
  * 模式2 - 远控模式：模拟 USB 有线键盘 + BLE 蓝牙键盘远程控制电脑
@@ -56,6 +56,40 @@
 #endif
 #ifndef HID_KEY_MEDIA_PREVIOUS_TRACK
 #define HID_KEY_MEDIA_PREVIOUS_TRACK 0xB6
+#endif
+// 符号键 HID 键码
+#ifndef HID_KEY_MINUS
+#define HID_KEY_MINUS           0x2D
+#endif
+#ifndef HID_KEY_EQUAL
+#define HID_KEY_EQUAL           0x2E
+#endif
+#ifndef HID_KEY_BRACKET_LEFT
+#define HID_KEY_BRACKET_LEFT    0x2F
+#endif
+#ifndef HID_KEY_BRACKET_RIGHT
+#define HID_KEY_BRACKET_RIGHT   0x30
+#endif
+#ifndef HID_KEY_BACKSLASH
+#define HID_KEY_BACKSLASH       0x31
+#endif
+#ifndef HID_KEY_SEMICOLON
+#define HID_KEY_SEMICOLON       0x33
+#endif
+#ifndef HID_KEY_APOSTROPHE
+#define HID_KEY_APOSTROPHE      0x34
+#endif
+#ifndef HID_KEY_GRAVE
+#define HID_KEY_GRAVE           0x35
+#endif
+#ifndef HID_KEY_COMMA
+#define HID_KEY_COMMA           0x36
+#endif
+#ifndef HID_KEY_PERIOD
+#define HID_KEY_PERIOD          0x37
+#endif
+#ifndef HID_KEY_SLASH
+#define HID_KEY_SLASH           0x38
 #endif
 
 // ====================== USB HID 报告描述符 ======================
@@ -871,6 +905,53 @@ void sendUsbKeyPress(uint8_t keycode) {
     sendUsbRawReport(0, 0);
 }
 
+// 字符 → HID 键码 + 是否需要 Shift
+uint8_t charToHidKey(char c, bool& needShift) {
+    needShift = false;
+    if (c >= 'a' && c <= 'z') return HID_KEY_A + (c - 'a');
+    if (c >= 'A' && c <= 'Z') { needShift = true; return HID_KEY_A + (c - 'A'); }
+    if (c >= '1' && c <= '9') return HID_KEY_1 + (c - '1');
+    if (c == '0') return HID_KEY_0;
+    if (c == ' ') return HID_KEY_SPACE;
+    if (c == '\n') return HID_KEY_ENTER;
+    // 符号键（US 键盘布局）
+    switch (c) {
+        case '!': needShift = true; return HID_KEY_1;
+        case '@': needShift = true; return HID_KEY_2;
+        case '#': needShift = true; return HID_KEY_3;
+        case '$': needShift = true; return HID_KEY_4;
+        case '%': needShift = true; return HID_KEY_5;
+        case '^': needShift = true; return HID_KEY_6;
+        case '&': needShift = true; return HID_KEY_7;
+        case '*': needShift = true; return HID_KEY_8;
+        case '(': needShift = true; return HID_KEY_9;
+        case ')': needShift = true; return HID_KEY_0;
+        case '-': return HID_KEY_MINUS;
+        case '_': needShift = true; return HID_KEY_MINUS;
+        case '=': return HID_KEY_EQUAL;
+        case '+': needShift = true; return HID_KEY_EQUAL;
+        case '[': return HID_KEY_BRACKET_LEFT;
+        case '{': needShift = true; return HID_KEY_BRACKET_LEFT;
+        case ']': return HID_KEY_BRACKET_RIGHT;
+        case '}': needShift = true; return HID_KEY_BRACKET_RIGHT;
+        case '\\': return HID_KEY_BACKSLASH;
+        case '|': needShift = true; return HID_KEY_BACKSLASH;
+        case ';': return HID_KEY_SEMICOLON;
+        case ':': needShift = true; return HID_KEY_SEMICOLON;
+        case '\'': return HID_KEY_APOSTROPHE;
+        case '"': needShift = true; return HID_KEY_APOSTROPHE;
+        case '`': return HID_KEY_GRAVE;
+        case '~': needShift = true; return HID_KEY_GRAVE;
+        case ',': return HID_KEY_COMMA;
+        case '<': needShift = true; return HID_KEY_COMMA;
+        case '.': return HID_KEY_PERIOD;
+        case '>': needShift = true; return HID_KEY_PERIOD;
+        case '/': return HID_KEY_SLASH;
+        case '?': needShift = true; return HID_KEY_SLASH;
+    }
+    return 0;
+}
+
 // 真实键盘语义：按下字符键后松开，修饰键保持按住
 void sendUsbKeyTapHoldingModifiers(uint8_t keycode) {
     uint8_t m = currentModifierBits();
@@ -882,16 +963,14 @@ void sendUsbKeyTapHoldingModifiers(uint8_t keycode) {
 void sendUsbString(const char* str) {
     while (*str) {
         char c = *str++;
-        if (c >= 'a' && c <= 'z') sendUsbKeyPress(HID_KEY_A + (c - 'a'));
-        else if (c >= 'A' && c <= 'Z') {
-            sendUsbRawReport(0x02, HID_KEY_A + (c - 'A'));
+        bool needShift = false;
+        uint8_t keycode = charToHidKey(c, needShift);
+        if (keycode) {
+            uint8_t mods = needShift ? 0x02 : 0;
+            sendUsbRawReport(mods, keycode);
             delay(10);
             sendUsbRawReport(0, 0);
         }
-        else if (c >= '1' && c <= '9') sendUsbKeyPress(HID_KEY_1 + (c - '1'));
-        else if (c == '0') sendUsbKeyPress(HID_KEY_0);
-        else if (c == ' ') sendUsbKeyPress(HID_KEY_SPACE);
-        else if (c == '\n') sendUsbKeyPress(HID_KEY_ENTER);
         delay(20);
     }
 }
@@ -933,11 +1012,11 @@ void sendBleKeyPressWithModifiers(uint8_t keycode, bool ctrl, bool alt, bool shi
     bleKeyboard.sendReport((KeyReport*)emptyReport);
 }
 
-void sendBleString(const char* str) { 
+void sendBleString(const char* str) {
     if (bleReady && bleKeyboard.isConnected()) {
-        // HID 键盘只能发送 ASCII 键码，过滤掉中文等非 ASCII 字节避免乱码
         for (const char* p = str; *p; p++) {
             if ((uint8_t)*p < 128) bleKeyboard.write(*p);
+            delay(20);
         }
     }
 }
@@ -1026,17 +1105,26 @@ void handleRemoteCommand(JsonObject& cmd) {
         String ch = cmd["char"]; 
         if (ch.length() == 1) {
             char c = ch[0];
-            uint8_t keycode = 0;
-            if (c >= 'a' && c <= 'z') keycode = HID_KEY_A + (c - 'a');
-            else if (c >= 'A' && c <= 'Z') keycode = HID_KEY_A + (c - 'A');
-            else if (c >= '1' && c <= '9') keycode = HID_KEY_1 + (c - '1');
-            else if (c == '0') keycode = HID_KEY_0;
-            else if (c == ' ') keycode = HID_KEY_SPACE;
-            else if (c == '\n') keycode = HID_KEY_ENTER;
-            
+            bool needShift = false;
+            uint8_t keycode = charToHidKey(c, needShift);
             if (keycode) {
-                if (ctrlPressed || altPressed || shiftPressed || guiPressed) {
+                // 用户按了修饰键 或 字符需要 Shift：走带修饰键路径
+                if (ctrlPressed || altPressed || guiPressed) {
                     sendRemoteKeyTapHoldingModifiers(keycode);
+                } else if (shiftPressed || needShift) {
+                    // 强制 Shift 位
+                    if (xSemaphoreTake(hidMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+                        if (usbHidReady) {
+                            sendUsbRawReport(0x02, keycode);
+                            delay(10);
+                            sendUsbRawReport(0, 0);
+                        } else if (bleReady && bleKeyboard.isConnected()) {
+                            sendBleRawReport(0x02, keycode);
+                            delay(50);
+                            sendBleRawReport(0, 0);
+                        }
+                        xSemaphoreGive(hidMutex);
+                    }
                 } else {
                     sendRemoteKeyPress(keycode);
                 }
@@ -1320,7 +1408,7 @@ void initRemoteMode() {
 void setupWebServer() {
     server.on("/", HTTP_GET, []() {
         String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1'>";
-        html += "<title>ESP32 双模式桥接器 v5.4.3</title><style>";
+        html += "<title>ESP32 双模式桥接器 v5.4.4</title><style>";
         html += "*{margin:0;padding:0;box-sizing:border-box;}";
         html += "body{font-family:'Segoe UI',Arial,sans-serif;background:linear-gradient(135deg,#1a1a2e,#16213e);min-height:100vh;color:#eee;}";
         html += ".container{max-width:1200px;margin:0 auto;padding:20px;}h1{text-align:center;margin-bottom:30px;color:#00d4ff;}";
@@ -1339,7 +1427,10 @@ void setupWebServer() {
         html += "input,select{padding:8px;border-radius:5px;border:1px solid #555;background:#2c3e50;color:white;}";
         html += ".remote-panel{display:" + String(currentWorkMode == MODE_REMOTE ? "block" : "none") + ";}";
         html += ".printer-panel{display:" + String(currentWorkMode == MODE_PRINTER ? "block" : "none") + ";}";
-        html += ".keyboard{display:grid;grid-template-columns:repeat(10,1fr);gap:8px;margin-top:15px;}";
+        html += ".keyboard{display:flex;flex-direction:column;gap:5px;margin-top:15px;}";
+        html += ".kbd-row{display:grid;grid-template-columns:repeat(12,1fr);gap:5px;}";
+        html += ".kbd-row:has(.key.wide){grid-template-columns:repeat(10,1fr);}";
+        html += ".key .sub{display:block;font-size:10px;color:#888;margin-top:2px;}";
         html += ".media-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(92px,1fr));gap:8px;margin-top:15px;}";
         html += ".key{background:#2c3e50;padding:12px;text-align:center;border-radius:8px;cursor:pointer;transition:0.1s;min-width:0;word-break:break-all;}";
         html += ".key:active{background:#e67e22;transform:scale(0.95);}.key.wide{grid-column:span 2;}";
@@ -1352,12 +1443,12 @@ void setupWebServer() {
         html += ".wifi-table td input{padding:5px 8px;width:140px;margin-right:6px;}";
         html += ".wifi-add{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:10px;}.wifi-add select{min-width:270px;}";
         html += ".reboot-tip{display:none;margin-top:12px;padding:10px 12px;background:rgba(243,156,18,.18);border:1px solid #f39c12;border-radius:8px;line-height:1.6;}";
-        html += "@media(max-width:768px){.keyboard{grid-template-columns:repeat(5,1fr);}.key{padding:10px 4px;font-size:13px;}.media-row{grid-template-columns:repeat(auto-fit,minmax(80px,1fr));}}";
+        html += "@media(max-width:768px){.kbd-row{grid-template-columns:repeat(6,1fr);}.kbd-row:has(.key.wide){grid-template-columns:repeat(5,1fr);}.key{padding:10px 4px;font-size:13px;}.media-row{grid-template-columns:repeat(auto-fit,minmax(80px,1fr));}}";
         html += "</style><script>";
         html += "let ws=null;";
         html += "function connectWS(){ws=new WebSocket('ws://'+window.location.hostname+':81');ws.onopen=()=>console.log('WS ok');ws.onclose=()=>setTimeout(connectWS,3000);}";
         html += "function sendCmd(c){if(ws&&ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify(c));}";
-        html += "function sendKey(k){sendCmd({type:'key',key:k});}function sendChar(c){sendCmd({type:'char',char:c});}";
+        html += "function sendKey(k){sendCmd({type:'key',key:k});}function sendChar(c){sendCmd({type:'char',char:c});}function sendHex(h){sendCmd({type:'char',char:String.fromCharCode(parseInt(h,16))});}";
         html += "function sendText(){let t=document.getElementById('textInput').value;if(t){sendCmd({type:'text',text:t});document.getElementById('textInput').value='';}}";
         html += "function toggleModifier(m){let b=document.getElementById('mod_'+m);let a=b.classList.toggle('active');sendCmd({type:'modifier',modifier:m,pressed:a});}";
         html += "function sendCombined(k){sendCmd({type:'combined',key:k});}function sendMedia(k){sendCmd({type:'media',media:k});}";
@@ -1390,7 +1481,7 @@ void setupWebServer() {
         html += "function waitReboot(){let tip=document.getElementById('rebootTip');tip.style.display='block';tip.innerHTML='&#9203; 已保存，设备正在重启并尝试连接该网络，请不要关闭页面，恢复后将自动刷新……';let sec=0;let timer=setInterval(()=>{sec+=2;let ctrl=new AbortController();setTimeout(()=>ctrl.abort(),3000);fetch('/api/status',{cache:'no-store',signal:ctrl.signal}).then(r=>r.json()).then(d=>{clearInterval(timer);tip.innerHTML='&#9989; 设备已上线，IP：'+d.ip+'，正在刷新页面……';setTimeout(()=>location.reload(),1000);}).catch(()=>{if(sec>=70){clearInterval(timer);tip.innerHTML+='<br>&#9888;&#65039; 70 秒内未发现设备：若新网络与当前不同，请把手机/电脑切换到该网络后访问设备新 IP（也可在串口日志或路由器中查看）。';}});},2000);}";
         html += "setInterval(()=>{fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('mode_display').innerText=d.mode==='printer'?'🖨️ Printer':'🎮 Remote';document.getElementById('device_status').innerHTML=d.printer_ready?'🖨️ 打印机已连接':(d.mode==='remote'?(d.usb_hid_ready?'🔌 有线已连接':(d.ble_connected?'🔵 蓝牙已连接':'⏳ 等待连接')):'❌ Not Ready');document.getElementById('ip_display').innerText=d.ip;document.getElementById('wifi_display').innerText=d.ssid;document.getElementById('heap_display').innerText=d.heap;let ps=document.getElementById('pinfo_status');if(ps){ps.innerHTML=d.printer_ready?\"<span class='online'>&#9679; 就绪</span>\":\"<span class='offline'>&#9679; 未连接</span>\";document.getElementById('pinfo_mfr').innerText=d.printer_ready&&d.manufacturer?d.manufacturer:'—';document.getElementById('pinfo_model').innerText=d.printer_ready&&d.model?d.model:'—';document.getElementById('pinfo_sn').innerText=d.printer_ready&&d.serial?d.serial:'—';let pd=document.getElementById('pinfo_diag');if(pd)pd.textContent=d.info_diag?('诊断: '+d.info_diag):'';}});},3000);";
         html += "window.onload=()=>{connectWS();loadSavedWifi();scanWifi();loadLedStatus();};</script></head><body><div class='container'>";
-        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.4.3</h1>";
+        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.4.4</h1>";
         html += "<div class='mode-switch'><button class='mode-btn printer" + String(currentWorkMode == MODE_PRINTER ? " active" : "") + "' onclick='switchMode(\"printer\")'>🖨️ 打印模式</button>";
         html += "<button class='mode-btn remote" + String(currentWorkMode == MODE_REMOTE ? " active" : "") + "' onclick='switchMode(\"remote\")'>🎮 远控模式</button></div>";
         html += "<div class='card'><h3>📊 系统状态</h3><div class='status-grid'>";
@@ -1410,13 +1501,20 @@ void setupWebServer() {
         html += "</div></div></div>";
         html += "<div class='remote-panel'><div class='card'><h3>🎮 远控模式</h3>";
         html += "<div class='modifier-row'><div class='modifier' id='mod_ctrl' onclick='toggleModifier(\"ctrl\")'>Ctrl</div><div class='modifier' id='mod_alt' onclick='toggleModifier(\"alt\")'>Alt</div><div class='modifier' id='mod_shift' onclick='toggleModifier(\"shift\")'>Shift</div><div class='modifier' id='mod_gui' onclick='toggleModifier(\"gui\")'>Win</div></div>";
-        html += "<div class='text-input'><input type='text' id='textInput' placeholder='仅支持英文/数字/符号，中文请切换电脑输入法后敲拼音'><button class='primary' onclick='sendText()'>📤 发送</button></div><div class='keyboard'>";
-        for(int i=1;i<=10;i++) html += "<div class='key' onclick='sendChar(\"" + String(i%10) + "\")'>" + String(i%10) + "</div>";
-        const char* keys[] = {"q","w","e","r","t","y","u","i","o","p","a","s","d","f","g","h","j","k","l","z","x","c","v","b","n","m"};
-        for(auto& k : keys) html += "<div class='key' onclick='sendChar(\"" + String(k) + "\")'>" + String(k) + "</div>";
-        const char* funcs[] = {"space","enter","tab","esc","backspace","del","up","down","left","right"};
-        for(auto& f : funcs) html += "<div class='key wide' onclick='sendKey(\"" + String(f) + "\")'>" + String(f) + "</div>";
-        html += "</div><div style='margin-top:15px;'><h4>🎵 媒体控制</h4><div class='media-row'>";
+        html += "<div class='text-input'><input type='text' id='textInput' placeholder='仅支持英文/数字/符号，中文请切换电脑输入法后敲拼音'><button class='primary' onclick='sendText()'>📤 发送</button></div><div class='keyboard' id='kbd'></div>";
+        html += "<script>(function(){var k=document.getElementById('kbd');if(!k)return;var h='';";
+        html += "var row1=[['1','!'],['2','@'],['3','#'],['4','$'],['5','%'],['6','^'],['7','&'],['8','*'],['9','('],['0',')'],['-','_'],['=','+']];";
+        html += "h+='<div class=\"kbd-row\">';row1.forEach(function(k){h+='<div class=\"key\" onclick=\"sendHex(\\''+k[0].charCodeAt(0).toString(16)+'\\')\"><span>'+k[0]+'</span><span class=\"sub\">'+k[1]+'</span></div>';});h+='</div>';";
+        html += "var row2=[['q'],['w'],['e'],['r'],['t'],['y'],['u'],['i'],['o'],['p'],['[','{'],[']','}']];";
+        html += "h+='<div class=\"kbd-row\">';row2.forEach(function(k){h+='<div class=\"key\" onclick=\"sendHex(\\''+k[0].charCodeAt(0).toString(16)+'\\')\">'+k[0]+(k[1]?'<span class=\"sub\">'+k[1]+'</span>':'')+'</div>';});h+='</div>';";
+        html += "var row3=[['a'],['s'],['d'],['f'],['g'],['h'],['j'],['k'],['l'],[';',':'],['\\'','\"']];";
+        html += "h+='<div class=\"kbd-row\">';row3.forEach(function(k){h+='<div class=\"key\" onclick=\"sendHex(\\''+k[0].charCodeAt(0).toString(16)+'\\')\">'+k[0]+(k[1]?'<span class=\"sub\">'+k[1]+'</span>':'')+'</div>';});h+='</div>';";
+        html += "var row4=[['z'],['x'],['c'],['v'],['b'],['n'],['m'],[',','<'],['.','>'],['/','?'],['\\\\','|']];";
+        html += "h+='<div class=\"kbd-row\">';row4.forEach(function(k){h+='<div class=\"key\" onclick=\"sendHex(\\''+k[0].charCodeAt(0).toString(16)+'\\')\">'+k[0]+(k[1]?'<span class=\"sub\">'+k[1]+'</span>':'')+'</div>';});h+='</div>';";
+        html += "var row5=[['space','␣ space'],['enter','⏎ enter'],['tab','⇥ tab'],['esc','ESC'],['backspace','⌫ backspace'],['del','DEL'],['up','↑'],['down','↓'],['left','←'],['right','→']];";
+        html += "h+='<div class=\"kbd-row\">';row5.forEach(function(k){h+='<div class=\"key wide\" onclick=\"sendKey(\\''+k[0]+'\\')\">'+k[1]+'</div>';});h+='</div>';";
+        html += "k.innerHTML=h;})();</script>";
+        html += "<div style='margin-top:15px;'><h4>🎵 媒体控制</h4><div class='media-row'>";
         const char* media[] = {"volup","voldown","mute","playpause","next","prev"};
         for(auto& m : media) html += "<div class='key' onclick='sendMedia(\"" + String(m) + "\")'>" + String(m) + "</div>";
         html += "</div></div>";
@@ -1648,7 +1746,7 @@ void setupWebServer() {
 void setup() {
     Serial.begin(115200); 
     delay(1000);
-    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.4.3 ===\n");
+    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.4.4 ===\n");
     
     // RGB LED 初始化
     pixel.begin();
