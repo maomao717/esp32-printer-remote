@@ -1,5 +1,5 @@
 /**
- * ESP32-S3 双模式 USB 桥接器 v5.4.5 - 打印模式：USB打印机→网络打印+打印机信息；远控：有线 USB HID + 蓝牙 BLE HID
+ * ESP32-S3 双模式 USB 桥接器 v5.4.6 - 打印模式：USB打印机→网络打印+打印机信息；远控：有线 USB HID + 蓝牙 BLE HID
  *
  * 模式1 - 打印模式：USB打印机 → 网络打印（RAW端口9100）
  * 模式2 - 远控模式：模拟 USB 有线键盘 + BLE 蓝牙键盘远程控制电脑
@@ -1405,7 +1405,7 @@ void initRemoteMode() {
 void setupWebServer() {
     server.on("/", HTTP_GET, []() {
         String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1'>";
-        html += "<title>ESP32 双模式桥接器 v5.4.5</title><style>";
+        html += "<title>ESP32 双模式桥接器 v5.4.6</title><style>";
         html += "*{margin:0;padding:0;box-sizing:border-box;}";
         html += "body{font-family:'Segoe UI',Arial,sans-serif;background:linear-gradient(135deg,#1a1a2e,#16213e);min-height:100vh;color:#eee;}";
         html += ".container{max-width:1200px;margin:0 auto;padding:20px;}h1{text-align:center;margin-bottom:30px;color:#00d4ff;}";
@@ -1441,8 +1441,17 @@ void setupWebServer() {
         html += ".wifi-add{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:10px;}.wifi-add select{min-width:270px;}";
         html += ".reboot-tip{display:none;margin-top:12px;padding:10px 12px;background:rgba(243,156,18,.18);border:1px solid #f39c12;border-radius:8px;line-height:1.6;}";
         html += "@media(max-width:768px){.kbd-row{grid-template-columns:repeat(6,1fr);}.kbd-row:has(.key.wide){grid-template-columns:repeat(5,1fr);}.key{padding:10px 4px;font-size:13px;}.media-row{grid-template-columns:repeat(auto-fit,minmax(80px,1fr));}}";
+        // 手机端横屏布局：保持真实键盘完整排列（优先级高于上方768px媒体查询的6列重排），按键加大适合触按
+        html += "html.mobile .kbd-row{grid-template-columns:repeat(12,1fr);}";
+        html += "html.mobile .kbd-row:has(.key.wide){grid-template-columns:repeat(10,1fr);}";
+        html += "html.mobile .key{padding:18px 4px;font-size:17px;min-height:56px;}";
+        html += "html.mobile .key .sub{font-size:12px;}";
+        html += ".rotate-tip{display:none;margin-top:10px;padding:10px;background:rgba(230,126,34,.2);border:1px solid #e67e22;border-radius:8px;text-align:center;font-size:14px;}";
         html += "</style><script>";
         html += "let ws=null;";
+        html += "var isMobile=/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);if(isMobile)document.documentElement.classList.add('mobile');";
+        html += "function checkOri(){var t=document.getElementById('rotateTip');if(t)t.style.display=(isMobile&&window.innerHeight>window.innerWidth)?'block':'none';}";
+        html += "window.addEventListener('resize',checkOri);";
         html += "function connectWS(){ws=new WebSocket('ws://'+window.location.hostname+':81');ws.onopen=()=>console.log('WS ok');ws.onclose=()=>setTimeout(connectWS,3000);}";
         html += "function sendCmd(c){if(ws&&ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify(c));}";
         html += "function sendKey(k){sendCmd({type:'key',key:k});}function sendChar(c){sendCmd({type:'char',char:c});}function sendHex(h){sendCmd({type:'char',char:String.fromCharCode(parseInt(h,16))});}";
@@ -1477,8 +1486,8 @@ void setupWebServer() {
         // 重启后轮询等待设备重新上线
         html += "function waitReboot(){let tip=document.getElementById('rebootTip');tip.style.display='block';tip.innerHTML='&#9203; 已保存，设备正在重启并尝试连接该网络，请不要关闭页面，恢复后将自动刷新……';let sec=0;let timer=setInterval(()=>{sec+=2;let ctrl=new AbortController();setTimeout(()=>ctrl.abort(),3000);fetch('/api/status',{cache:'no-store',signal:ctrl.signal}).then(r=>r.json()).then(d=>{clearInterval(timer);tip.innerHTML='&#9989; 设备已上线，IP：'+d.ip+'，正在刷新页面……';setTimeout(()=>location.reload(),1000);}).catch(()=>{if(sec>=70){clearInterval(timer);tip.innerHTML+='<br>&#9888;&#65039; 70 秒内未发现设备：若新网络与当前不同，请把手机/电脑切换到该网络后访问设备新 IP（也可在串口日志或路由器中查看）。';}});},2000);}";
         html += "setInterval(()=>{fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('mode_display').innerText=d.mode==='printer'?'🖨️ Printer':'🎮 Remote';document.getElementById('device_status').innerHTML=d.printer_ready?'🖨️ 打印机已连接':(d.mode==='remote'?(d.usb_hid_ready?'🔌 有线已连接':(d.ble_connected?'🔵 蓝牙已连接':'⏳ 等待连接')):'❌ Not Ready');document.getElementById('ip_display').innerText=d.ip;document.getElementById('wifi_display').innerText=d.ssid;document.getElementById('heap_display').innerText=d.heap;let ps=document.getElementById('pinfo_status');if(ps){ps.innerHTML=d.printer_ready?\"<span class='online'>&#9679; 就绪</span>\":\"<span class='offline'>&#9679; 未连接</span>\";document.getElementById('pinfo_mfr').innerText=d.printer_ready&&d.manufacturer?d.manufacturer:'—';document.getElementById('pinfo_model').innerText=d.printer_ready&&d.model?d.model:'—';document.getElementById('pinfo_sn').innerText=d.printer_ready&&d.serial?d.serial:'—';let pd=document.getElementById('pinfo_diag');if(pd)pd.textContent=d.info_diag?('诊断: '+d.info_diag):'';}});},3000);";
-        html += "window.onload=()=>{connectWS();loadSavedWifi();scanWifi();loadLedStatus();};</script></head><body><div class='container'>";
-        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.4.5</h1>";
+        html += "window.onload=()=>{connectWS();loadSavedWifi();scanWifi();loadLedStatus();checkOri();};</script></head><body><div class='container'>";
+        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.4.6</h1>";
         html += "<div class='mode-switch'><button class='mode-btn printer" + String(currentWorkMode == MODE_PRINTER ? " active" : "") + "' onclick='switchMode(\"printer\")'>🖨️ 打印模式</button>";
         html += "<button class='mode-btn remote" + String(currentWorkMode == MODE_REMOTE ? " active" : "") + "' onclick='switchMode(\"remote\")'>🎮 远控模式</button></div>";
         html += "<div class='card'><h3>📊 系统状态</h3><div class='status-grid'>";
@@ -1498,7 +1507,7 @@ void setupWebServer() {
         html += "</div></div></div>";
         html += "<div class='remote-panel'><div class='card'><h3>🎮 远控模式</h3>";
         html += "<div class='modifier-row'><div class='modifier' id='mod_ctrl' onclick='toggleModifier(\"ctrl\")'>Ctrl</div><div class='modifier' id='mod_alt' onclick='toggleModifier(\"alt\")'>Alt</div><div class='modifier' id='mod_shift' onclick='toggleModifier(\"shift\")'>Shift</div><div class='modifier' id='mod_gui' onclick='toggleModifier(\"gui\")'>Win</div></div>";
-        html += "<div class='text-input'><input type='text' id='textInput' placeholder='仅支持英文/数字/符号，中文请切换电脑输入法后敲拼音'><button class='primary' onclick='sendText()'>📤 发送</button></div><div class='keyboard' id='kbd'></div>";
+        html += "<div class='text-input'><input type='text' id='textInput' placeholder='仅支持英文/数字/符号，中文请切换电脑输入法后敲拼音'><button class='primary' onclick='sendText()'>📤 发送</button></div><div id='rotateTip' class='rotate-tip'>📱 检测到手机端，请将手机横屏使用键盘</div><div class='keyboard' id='kbd'></div>";
         html += "<script>(function(){var k=document.getElementById('kbd');if(!k)return;var h='';";
         html += "var row1=[['1','!'],['2','@'],['3','#'],['4','$'],['5','%'],['6','^'],['7','&'],['8','*'],['9','('],['0',')'],['-','_'],['=','+']];";
         html += "h+='<div class=\"kbd-row\">';row1.forEach(function(k){h+='<div class=\"key\" onclick=\"sendHex(\\''+k[0].charCodeAt(0).toString(16)+'\\')\"><span>'+k[0]+'</span><span class=\"sub\">'+k[1]+'</span></div>';});h+='</div>';";
@@ -1743,7 +1752,7 @@ void setupWebServer() {
 void setup() {
     Serial.begin(115200); 
     delay(1000);
-    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.4.5 ===\n");
+    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.4.6 ===\n");
     
     // RGB LED 初始化
     pixel.begin();
