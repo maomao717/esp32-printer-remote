@@ -1,5 +1,5 @@
 /**
- * ESP32-S3 双模式 USB 桥接器 v5.4.2 - 打印模式：USB打印机→网络打印+打印机信息；远控：有线 USB HID + 蓝牙 BLE HID
+ * ESP32-S3 双模式 USB 桥接器 v5.4.3 - 打印模式：USB打印机→网络打印+打印机信息；远控：有线 USB HID + 蓝牙 BLE HID
  *
  * 模式1 - 打印模式：USB打印机 → 网络打印（RAW端口9100）
  * 模式2 - 远控模式：模拟 USB 有线键盘 + BLE 蓝牙键盘远程控制电脑
@@ -82,6 +82,8 @@ volatile bool deviceConnected = false;
 volatile bool remoteReady = false;
 volatile bool usbHidReady = false;
 volatile bool bleReady = false;
+volatile bool peerIsMobile = false;   // 蓝牙对端是否为手机/安卓
+String peerDeviceName = "";            // 蓝牙对端设备名称
 
 Preferences prefs;
 WebServer server(WEB_PORT);
@@ -1067,10 +1069,57 @@ void handleRemoteCommand(JsonObject& cmd) {
         else if (keyName == "a") keyCode = HID_KEY_A;
         else if (keyName == "z") keyCode = HID_KEY_Z; 
         else if (keyName == "r") keyCode = HID_KEY_R;
+        else if (keyName == "tab") {
+            // 切换任务：模拟安卓最近应用键行为
+            // 第一次按：按下 Alt，点一下 Tab（Alt 保持按住，显示任务列表）
+            // 第二次按：再点一下 Tab，然后松开 Alt（切换到选中任务）
+            // 超过 5 秒未按第二次则自动松开 Alt
+            static bool altTabActive = false;
+            static unsigned long altTabTime = 0;
+            if (altTabActive && (millis() - altTabTime > 5000)) {
+                altTabActive = false;
+            }
+            if (xSemaphoreTake(hidMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+                if (usbHidReady) {
+                    if (!altTabActive) {
+                        sendUsbRawReport(0x04, HID_KEY_TAB);  // Alt+Tab 按下
+                        delay(10);
+                        sendUsbRawReport(0x04, 0);            // 松开 Tab，Alt 保持
+                        altTabActive = true;
+                        altTabTime = millis();
+                    } else {
+                        sendUsbRawReport(0x04, HID_KEY_TAB);  // 再按 Tab
+                        delay(10);
+                        sendUsbRawReport(0, 0);                // 松开 Tab 和 Alt
+                        altTabActive = false;
+                    }
+                } else if (bleReady && bleKeyboard.isConnected()) {
+                    if (!altTabActive) {
+                        sendBleRawReport(0x04, HID_KEY_TAB);
+                        delay(50);
+                        sendBleRawReport(0x04, 0);
+                        altTabActive = true;
+                        altTabTime = millis();
+                    } else {
+                        sendBleRawReport(0x04, HID_KEY_TAB);
+                        delay(50);
+                        sendBleRawReport(0, 0);
+                        altTabActive = false;
+                    }
+                }
+                xSemaphoreGive(hidMutex);
+            }
+            return;
+        }
         if (keyCode) sendRemoteKeyTapHoldingModifiers(keyCode);
     } 
     else if (type == "media") {
         String mediaKey = cmd["media"];
+        // 安卓菜单键：走键盘 Application 键(0x65)，安卓通常映射为菜单键，不走 Consumer 通道
+        if (mediaKey == "menu") {
+            sendRemoteKeyTapHoldingModifiers(0x65);
+            return;
+        }
         // Consumer Control 标准 usage code（有线/蓝牙共用同一数值）
         uint16_t usbUsage = 0;
         if (mediaKey == "volup") usbUsage = CONSUMER_CONTROL_VOLUME_INCREMENT;
@@ -1079,6 +1128,8 @@ void handleRemoteCommand(JsonObject& cmd) {
         else if (mediaKey == "playpause") usbUsage = CONSUMER_CONTROL_PLAY_PAUSE;
         else if (mediaKey == "next") usbUsage = CONSUMER_CONTROL_SCAN_NEXT;
         else if (mediaKey == "prev") usbUsage = CONSUMER_CONTROL_SCAN_PREVIOUS;
+        else if (mediaKey == "back") usbUsage = CONSUMER_CONTROL_BACK;
+        else if (mediaKey == "home") usbUsage = CONSUMER_CONTROL_HOME;
         if (!usbUsage) return;
 
         // 有线优先（Consumer Control 通道），蓝牙未连接时也由有线兜底
@@ -1098,6 +1149,8 @@ void handleRemoteCommand(JsonObject& cmd) {
             else if (mediaKey == "playpause") bleKeyboard.write(KEY_MEDIA_PLAY_PAUSE);
             else if (mediaKey == "next") bleKeyboard.write(KEY_MEDIA_NEXT_TRACK);
             else if (mediaKey == "prev") bleKeyboard.write(KEY_MEDIA_PREVIOUS_TRACK);
+            else if (mediaKey == "back") bleKeyboard.write(KEY_MEDIA_WWW_BACK);
+            else if (mediaKey == "home") bleKeyboard.write(KEY_MEDIA_WWW_HOME);
             delay(50);
             MediaKeyReport empty = {0, 0};
             bleKeyboard.write(empty);
@@ -1267,7 +1320,7 @@ void initRemoteMode() {
 void setupWebServer() {
     server.on("/", HTTP_GET, []() {
         String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1'>";
-        html += "<title>ESP32 双模式桥接器 v5.4.2</title><style>";
+        html += "<title>ESP32 双模式桥接器 v5.4.3</title><style>";
         html += "*{margin:0;padding:0;box-sizing:border-box;}";
         html += "body{font-family:'Segoe UI',Arial,sans-serif;background:linear-gradient(135deg,#1a1a2e,#16213e);min-height:100vh;color:#eee;}";
         html += ".container{max-width:1200px;margin:0 auto;padding:20px;}h1{text-align:center;margin-bottom:30px;color:#00d4ff;}";
@@ -1337,7 +1390,7 @@ void setupWebServer() {
         html += "function waitReboot(){let tip=document.getElementById('rebootTip');tip.style.display='block';tip.innerHTML='&#9203; 已保存，设备正在重启并尝试连接该网络，请不要关闭页面，恢复后将自动刷新……';let sec=0;let timer=setInterval(()=>{sec+=2;let ctrl=new AbortController();setTimeout(()=>ctrl.abort(),3000);fetch('/api/status',{cache:'no-store',signal:ctrl.signal}).then(r=>r.json()).then(d=>{clearInterval(timer);tip.innerHTML='&#9989; 设备已上线，IP：'+d.ip+'，正在刷新页面……';setTimeout(()=>location.reload(),1000);}).catch(()=>{if(sec>=70){clearInterval(timer);tip.innerHTML+='<br>&#9888;&#65039; 70 秒内未发现设备：若新网络与当前不同，请把手机/电脑切换到该网络后访问设备新 IP（也可在串口日志或路由器中查看）。';}});},2000);}";
         html += "setInterval(()=>{fetch('/api/status').then(r=>r.json()).then(d=>{document.getElementById('mode_display').innerText=d.mode==='printer'?'🖨️ Printer':'🎮 Remote';document.getElementById('device_status').innerHTML=d.printer_ready?'🖨️ 打印机已连接':(d.mode==='remote'?(d.usb_hid_ready?'🔌 有线已连接':(d.ble_connected?'🔵 蓝牙已连接':'⏳ 等待连接')):'❌ Not Ready');document.getElementById('ip_display').innerText=d.ip;document.getElementById('wifi_display').innerText=d.ssid;document.getElementById('heap_display').innerText=d.heap;let ps=document.getElementById('pinfo_status');if(ps){ps.innerHTML=d.printer_ready?\"<span class='online'>&#9679; 就绪</span>\":\"<span class='offline'>&#9679; 未连接</span>\";document.getElementById('pinfo_mfr').innerText=d.printer_ready&&d.manufacturer?d.manufacturer:'—';document.getElementById('pinfo_model').innerText=d.printer_ready&&d.model?d.model:'—';document.getElementById('pinfo_sn').innerText=d.printer_ready&&d.serial?d.serial:'—';let pd=document.getElementById('pinfo_diag');if(pd)pd.textContent=d.info_diag?('诊断: '+d.info_diag):'';}});},3000);";
         html += "window.onload=()=>{connectWS();loadSavedWifi();scanWifi();loadLedStatus();};</script></head><body><div class='container'>";
-        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.4.2</h1>";
+        html += "<h1>🔌 ESP32-S3 双模式桥接器 v5.4.3</h1>";
         html += "<div class='mode-switch'><button class='mode-btn printer" + String(currentWorkMode == MODE_PRINTER ? " active" : "") + "' onclick='switchMode(\"printer\")'>🖨️ 打印模式</button>";
         html += "<button class='mode-btn remote" + String(currentWorkMode == MODE_REMOTE ? " active" : "") + "' onclick='switchMode(\"remote\")'>🎮 远控模式</button></div>";
         html += "<div class='card'><h3>📊 系统状态</h3><div class='status-grid'>";
@@ -1366,6 +1419,12 @@ void setupWebServer() {
         html += "</div><div style='margin-top:15px;'><h4>🎵 媒体控制</h4><div class='media-row'>";
         const char* media[] = {"volup","voldown","mute","playpause","next","prev"};
         for(auto& m : media) html += "<div class='key' onclick='sendMedia(\"" + String(m) + "\")'>" + String(m) + "</div>";
+        html += "</div></div>";
+        html += "<div style='margin-top:15px;' id='androidKeys'><h4>📱 安卓控制</h4><div class='media-row'>";
+        html += "<div class='key' onclick='sendMedia(\"back\")'>⬅️ 返回</div>";
+        html += "<div class='key' onclick='sendMedia(\"home\")'>🏠 主页</div>";
+        html += "<div class='key' onclick='sendMedia(\"menu\")'>☰ 菜单</div>";
+        html += "<div class='key' onclick='sendCombined(\"tab\")'>☰ 切换任务</div>";
         html += "</div></div>";
         html += "<div style='margin-top:15px;'><h4>🔵 蓝牙</h4><p style='font-size:12px;color:#aaa;margin:6px 0;'>设备名：<strong>ESP32 Remote v3</strong>。配对异常/重连风暴时，先在电脑端删除设备，再点此按钮清除设备端绑定后重新配对。</p><button class='danger' onclick='clearBleBonds()'>🧹 清除蓝牙绑定并重启</button></div>";
         html += "</div></div>";
@@ -1415,6 +1474,7 @@ void setupWebServer() {
         doc["ssid"] = (currentNetMode == MODE_WIFI_CLIENT && WiFi.status() == WL_CONNECTED) ? WiFi.SSID() : AP_SSID;
         doc["heap"] = ESP.getFreeHeap(); 
         doc["ble_connected"] = bleReady ? bleKeyboard.isConnected() : false;
+        doc["peer_is_mobile"] = peerIsMobile;
         String response;
         serializeJson(doc, response);
         server.send(200, "application/json", response);
@@ -1588,7 +1648,7 @@ void setupWebServer() {
 void setup() {
     Serial.begin(115200); 
     delay(1000);
-    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.4.2 ===\n");
+    Serial.println("\n=== ESP32-S3 Dual Mode USB Bridge v5.4.3 ===\n");
     
     // RGB LED 初始化
     pixel.begin();
@@ -1648,6 +1708,14 @@ void loop() {
         }
         // 远控模式 LED：绿色常亮 = 已连接（有线或蓝牙任一），红色常亮 = 均未连接
         bool remoteConnected = usbHidReady || bleConnectedNow;
+        // 判断对端类型：USB 有线默认是电脑，蓝牙默认是手机/安卓
+        if (usbHidReady) {
+            peerIsMobile = false;
+        } else if (bleConnectedNow) {
+            peerIsMobile = true;
+        } else {
+            peerIsMobile = false;
+        }
         if (remoteConnected) {
             if (currentLedState != LED_STATE_IDLE_READY) setLedState(LED_STATE_IDLE_READY);
         } else {
