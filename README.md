@@ -194,9 +194,8 @@ MIT License
 
 ## 📧 联系方式
 
-- 作者：[你的名字]
-- GitHub：[你的GitHub用户名]
-- 项目地址：https://github.com/你的用户名/ESP32-Printer-Remote
+- 作者：[maomao717]
+- 项目地址：https://github.com/maomao717/ESP32-Printer-Remote
 ```
 
 ---
